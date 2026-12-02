@@ -25,8 +25,10 @@ repo sync -c -j8
 cd -; ./apply-patches.sh ~/hn/aosp
 docker build -t hero-art-build:16.04 docker/
 export AOSP=~/hn/aosp
-docker/run.sh 'source build/envsetup.sh && lunch hero_headless-eng && make -j8'
+docker/run.sh 'source build/envsetup.sh && lunch hero_headless-userdebug && make -j8 systemimage ramdisk'
 ```
+Build these two targets, not the default `make`: the full `droid` goal also compiles AOSP's GPU conformance tests
+(dEQP), which need ARMv7 instructions and fail on this ARMv6 target.
 
 ## 4. The ART boot image and app odex files (compiled on the PC for the ARM1136)
 ```

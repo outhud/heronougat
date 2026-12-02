@@ -828,6 +828,9 @@ static void init_parameters(HeroCamera *c)
 	p.set(CameraParameters::KEY_EXPOSURE_COMPENSATION_STEP, "0");
 	p.set(CameraParameters::KEY_ZOOM_SUPPORTED, "false");	/* jpeglib.h defines FALSE */
 	p.set(CameraParameters::KEY_VIDEO_SNAPSHOT_SUPPORTED, "false");
+	/* Recording is not implemented (start_recording fails), but stagefright's CameraSource reads this key before it gets
+	 * there and passes it to strcmp unchecked: without it mediaserver crashed on a NULL pointer (s16-f1, record button). */
+	p.set(CameraParameters::KEY_VIDEO_FRAME_FORMAT, CameraParameters::PIXEL_FORMAT_YUV420SP);
 	p.set(CameraParameters::KEY_ROTATION, "0");
 }
 
@@ -954,15 +957,18 @@ static int set_parameters(camera_device *d, const char *s)
 	p.unflatten(String8(s));
 	p.getPreviewSize(&pw, &ph);
 	p.getPictureSize(&w, &h);
+	/* An unsupported size keeps the current one instead of failing the whole call: LegacyCamera's video mode asks for
+	 * a 352x288 preview and a 2592x1952 snapshot and does not handle a setParameters error (the app crashed,
+	 * s16-f1). Video recording itself is not implemented (start_recording fails; the app reports that). */
+	pthread_mutex_lock(&c->lock);
 	if (!size_in_list(c->params.get(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES), pw, ph)) {
-		ALOGE("preview size %dx%d not supported", pw, ph);
-		return -EINVAL;
+		ALOGW("preview size %dx%d not supported: keeping the current one", pw, ph);
+		c->params.getPreviewSize(&pw, &ph);
 	}
 	if (!size_in_list(c->params.get(CameraParameters::KEY_SUPPORTED_PICTURE_SIZES), w, h)) {
-		ALOGE("picture size %dx%d not supported", w, h);
-		return -EINVAL;
+		ALOGW("picture size %dx%d not supported: keeping the current one", w, h);
+		c->params.getPictureSize(&w, &h);
 	}
-	pthread_mutex_lock(&c->lock);
 	c->params.setPreviewSize(pw, ph);
 	c->params.setPictureSize(w, h);
 	if (p.get(CameraParameters::KEY_JPEG_QUALITY))

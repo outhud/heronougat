@@ -29,7 +29,7 @@
 #        it back, for unattended RAM test boots of the release layout), no dev mode, no crumb watchdog; adbd, healthd
 #        and busybox from /system (ramdisk symlinks; make-images.sh copies them), no keymap payload, xz (ARM BCJ)
 #        ramdisk, hero.dir=heroart; fails if boot.img is larger than the partition (2621440 B).
-#      HERO_MOUNT: the hero-mount binary (stage6/tools/hero-mount/build.sh), default on the Intenso drive
+#      HERO_MOUNT: the hero-mount binary (tools/hero-mount/build.sh), required
 set -eu
 RELEASE=${RELEASE:-0}; TESTGUARD=${TESTGUARD:-0}; GUARD=1; [ "$RELEASE" = 1 ] && [ "$TESTGUARD" != 1 ] && GUARD=0
 [ "$RELEASE" = 1 ] && DEVSYS=

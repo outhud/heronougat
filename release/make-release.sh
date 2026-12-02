@@ -1,5 +1,5 @@
 #!/bin/bash
-# make-release.sh KERNEL_BUILD_DIR : the flashable HeroNougat zip (RELEASE.md) on the Intenso drive.
+# make-release.sh KERNEL_BUILD_DIR : the flashable HeroNougat zip (RELEASE.md), in OUT.
 #   1. boot.img: make-boot.sh RELEASE=1 through tools/boot-variant.sh (QEMU layout proof; the size gate in
 #      make-boot.sh refuses more than the 2,621,440-B boot partition)
 #   2. system.img + an empty userdata.img (USERDATA_MB, default 1024): make-images.sh RELEASE=1 KMOD=<kernel>

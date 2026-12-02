@@ -1,0 +1,27 @@
+From 91476a683db2ca0ac05b00eb6812ea99b9b3a7f6 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 21:45:38 +0000
+Subject: [PATCH 05/23] hero_headless: HeroHome launcher, Calculator,
+ ro.hero.nohwui
+
+---
+ target/product/hero_headless.mk | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index d587c60..ec488da 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -32,3 +32,12 @@ PRODUCT_PACKAGES += \
+ # default sans; Noto (other scripts) is left out for now: Skia skips font files that are not there.
+ $(call inherit-product-if-exists, frameworks/base/data/fonts/fonts.mk)
+ $(call inherit-product-if-exists, external/roboto-fonts/fonts.mk)
++
++# Home screen (stage 5b): HeroHome (hero-art stage5/apps/HeroHome, copied to vendor/hero) and one light
++# app to open from it. No GPU with OpenGL ES 2.0, so apps draw in software: ro.hero.nohwui makes
++# DisplayListCanvas.isAvailable() false (frameworks/base hero-armv6).
++PRODUCT_PACKAGES += \
++    HeroHome \
++    Calculator
++PRODUCT_PROPERTY_OVERRIDES += \
++    ro.hero.nohwui=1

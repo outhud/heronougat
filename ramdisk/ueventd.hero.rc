@@ -1,0 +1,23 @@
+# hero-art stage 10 (D90): the ONCRPC router nodes the GPS HAL (gps.hero, in system_server) opens. ueventd itself
+# puts the "oncrpc" class in /dev/oncrpc/ (devices.cpp); this gives system the router's server node (callback
+# registration) and the modem's LOC_API node. Loaded as /ueventd.${ro.hardware}.rc.
+/dev/oncrpc/00000000:*    0660   system     system
+/dev/oncrpc/3000008c:*    0660   system     system
+# hero-art stage 11 (D91): the modem's AT port (kernel smd_tty channel SMD_DS) for rild (user root, group radio).
+/dev/smd0                 0660   radio      radio
+# hero-art stage 15 (camera, CAMERA.md): the vendor msm camera driver's nodes (class msm_camera: control0, config0,
+# frame0) in /dev/msm_camera/ where HTC's liboemcamera opens them, and the camera's pmem devices, for cameraserver
+# (user cameraserver, groups audio camera ...).
+subsystem msm_camera
+    devname uevent_devname
+    dirname /dev/msm_camera
+/dev/msm_camera/*         0660   system     camera
+/dev/pmem_adsp            0660   system     camera
+/dev/pmem_camera          0660   system     camera
+/dev/hero_ppp             0660   system     camera
+# the camera's JPEG and LPM tasks on the ADSP (drivers/misc/hero-camera/hero_adspdev.c, class adsp), as the vendor
+# kernel named them, for HTC's liboemcamera in cameraserver (group audio)
+subsystem adsp
+    devname uevent_devname
+    dirname /dev/adsp
+/dev/adsp/*               0660   system     audio

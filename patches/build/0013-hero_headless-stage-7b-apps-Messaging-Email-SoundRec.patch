@@ -1,0 +1,27 @@
+From 0a717fd5d7203de7e27be85fe592c31b70732c9a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:54:52 +0000
+Subject: [PATCH 13/23] hero_headless: stage 7b apps (Messaging, Email,
+ SoundRecorder, Gallery, QuickSearchBox)
+
+---
+ target/product/hero_headless.mk | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index 7613d10..46406db 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -81,3 +81,12 @@ PRODUCT_PACKAGES += \
+     UserDictionaryProvider \
+     DocumentsUI \
+     ExternalStorageProvider
++
++# Stage 7b (2026-11-29, D85): more apps, to find where RAM runs out with a bigger LZ4 zram and the Multi-Gen
++# LRU. All Java; Messaging's two JNI libraries (libframesequence, libgiftranscode) pass the ARMv6 ISA gate.
++PRODUCT_PACKAGES += \
++    messaging \
++    Email \
++    SoundRecorder \
++    Gallery \
++    QuickSearchBox

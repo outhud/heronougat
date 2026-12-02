@@ -1,0 +1,50 @@
+From b06fe9663bb64db2fff2dcf5c0111a991d41ce5c Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 02:38:21 +0000
+Subject: [PATCH 17/20] ARMv6: StringEquals intrinsic on (compare-and-branch
+ instead of cbz)
+
+ARM state has no cbz; on the variant StringEquals uses CompareAndBranchIfZero (cmp + beq; the
+flags it clobbers are set again by the next cmp). Stock Thumb-2 still emits cbz. Tested: boot
+image gate-clean, Hello identical, FpTest bit-identical, run-tests 280/7/2 (020-string,
+021-string2, 082-inline-execute, 123-inline-execute2 pass).
+
+---
+ compiler/optimizing/intrinsics_arm.cc | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/compiler/optimizing/intrinsics_arm.cc b/compiler/optimizing/intrinsics_arm.cc
+index 3640e75..280cf3f 100644
+--- a/compiler/optimizing/intrinsics_arm.cc
++++ b/compiler/optimizing/intrinsics_arm.cc
+@@ -46,7 +46,7 @@ using IntrinsicSlowPathARM = IntrinsicSlowPath<InvokeDexCallingConventionVisitor
+ 
+ // The ARMv6 variant (ARM state, no VFP): the intrinsics whose code is ARMv6 ARM-state code with
+ // no FP. Excluded: the FP ones (VFP registers and instructions), rbit (Integer/Long.reverse,
+-// numberOfTrailingZeros), StringEquals (cbz) and SystemArrayCopy (not yet reviewed). An
++// numberOfTrailingZeros) and SystemArrayCopy (not yet reviewed). An
+ // excluded intrinsic stays a normal call, which is correct.
+ static bool IsArmv6Intrinsic(Intrinsics intrinsic) {
+   switch (intrinsic) {
+@@ -87,6 +87,7 @@ static bool IsArmv6Intrinsic(Intrinsics intrinsic) {
+     case Intrinsics::kUnsafeCASObject:
+     case Intrinsics::kStringCharAt:
+     case Intrinsics::kStringCompareTo:
++    case Intrinsics::kStringEquals:
+     case Intrinsics::kStringIndexOf:
+     case Intrinsics::kStringIndexOfAfter:
+     case Intrinsics::kStringNewStringFromBytes:
+@@ -1149,7 +1150,12 @@ void IntrinsicCodeGeneratorARM::VisitStringEquals(HInvoke* invoke) {
+   __ cmp(temp, ShifterOperand(temp1));
+   __ b(&return_false, NE);
+   // Return true if both strings are empty.
+-  __ cbz(temp, &return_true);
++  if (kArmUsesThumb2) {
++    __ cbz(temp, &return_true);
++  } else {
++    // ARM state has no cbz (the flags it would clobber are set again below).
++    __ CompareAndBranchIfZero(temp, &return_true);
++  }
+ 
+   // Reference equality check, return true if same reference.
+   __ cmp(str, ShifterOperand(arg));

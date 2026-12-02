@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 13b (D95): no window/transition animations on a fresh /data. Drawn in software at ~7 fps, each
+     300 ms transition only delays the next screen (owner: "phone has become too slow to use"). -->
+<resources>
+    <fraction name="def_window_animation_scale">0%</fraction>
+    <fraction name="def_window_transition_scale">0%</fraction>
+</resources>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 10 (D90): the HTC Hero's sensors (sensors.hero: BMA150, AK8973, microP light). -->
+<permissions>
+    <feature name="android.hardware.sensor.accelerometer" />
+    <feature name="android.hardware.sensor.compass" />
+    <feature name="android.hardware.sensor.light" />
+</permissions>

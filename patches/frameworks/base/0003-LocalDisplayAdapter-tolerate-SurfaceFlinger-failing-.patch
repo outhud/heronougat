@@ -1,0 +1,33 @@
+From 1b11fef3e5ce64f4ec2f1479ad09e8812926434d Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 21:56:00 +0000
+Subject: [PATCH 3/6] LocalDisplayAdapter: tolerate SurfaceFlinger failing to
+ report color modes
+
+HTC Hero ROM 2 (no hardware composer, software GL): getDisplayColorModes
+returned null on some boots and system_server died with an NPE in
+updateColorModesLocked. Treat it like the active-mode failure just above:
+log, assume COLOR_MODE_DEFAULT, ask again on the next pass.
+
+---
+ .../com/android/server/display/LocalDisplayAdapter.java    | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/services/core/java/com/android/server/display/LocalDisplayAdapter.java b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+index 86732257..2ecc0f94 100644
+--- a/services/core/java/com/android/server/display/LocalDisplayAdapter.java
++++ b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+@@ -112,6 +112,13 @@ final class LocalDisplayAdapter extends DisplayAdapter {
+                 activeColorMode = Display.COLOR_MODE_INVALID;
+             }
+             int[] colorModes = SurfaceControl.getDisplayColorModes(displayToken);
++            if (colorModes == null) {
++                // As for the active mode above: SurfaceFlinger could not answer (HTC Hero: no
++                // hardware composer, software GL; system_server died here with an NPE). Assume the
++                // default mode; the next configuration pass asks again.
++                Slog.w(TAG, "Unable to get color modes for display device " + builtInDisplayId);
++                colorModes = new int[] { Display.COLOR_MODE_DEFAULT };
++            }
+             LocalDisplayDevice device = mDevices.get(builtInDisplayId);
+             if (device == null) {
+                 // Display was added.

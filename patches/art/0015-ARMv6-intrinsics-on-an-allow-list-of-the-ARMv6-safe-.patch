@@ -1,0 +1,118 @@
+From df9f4d563c70e5ce7f03afd77afb3995da44699f Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 02:02:39 +0000
+Subject: [PATCH 15/20] ARMv6: intrinsics on, an allow-list of the ARMv6-safe
+ ones
+
+43 intrinsics whose ARM code is ARM-state ARMv6 with no FP: numberOfLeadingZeros, the
+reverseBytes ones, Math.abs/min/max for int/long, Memory peek/poke, Thread.currentThread,
+the Unsafe get/put/CAS int/object/long ones (ldrd/strd: atomic on the variant; their barriers
+are IP-safe), and String charAt/compareTo/indexOf/newStringFrom*/getCharsNoCheck. Excluded:
+the FP ones (VFP), the rbit ones (Integer/Long.reverse, numberOfTrailingZeros), StringEquals
+(cbz) and SystemArrayCopy (not reviewed); they stay calls.
+ART_ARMV6_INTRINSICS_OFF ("all" or a comma-separated list of names) in dex2oat's environment
+turns intrinsics off for bisecting; it found the StringCharAt / mode-3 bug.
+
+Tested (QEMU arm1136,vfp=off): boot image 51219/51244 methods, gate-clean; Hello identical;
+FpTest bit-identical; run-tests 280/7/2 (the stage 1 lists), 082-inline-execute and
+123-inline-execute2 pass.
+
+---
+ compiler/optimizing/intrinsics_arm.cc | 76 +++++++++++++++++++++++++--
+ 1 file changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/compiler/optimizing/intrinsics_arm.cc b/compiler/optimizing/intrinsics_arm.cc
+index b7cde35..3640e75 100644
+--- a/compiler/optimizing/intrinsics_arm.cc
++++ b/compiler/optimizing/intrinsics_arm.cc
+@@ -16,6 +16,9 @@
+ 
+ #include "intrinsics_arm.h"
+ 
++#include <stdlib.h>
++#include <sstream>
++
+ #include "arch/arm/instruction_set_features_arm.h"
+ #include "art_method.h"
+ #include "code_generator_arm.h"
+@@ -41,10 +44,77 @@ ArenaAllocator* IntrinsicCodeGeneratorARM::GetAllocator() {
+ 
+ using IntrinsicSlowPathARM = IntrinsicSlowPath<InvokeDexCallingConventionVisitorARM>;
+ 
++// The ARMv6 variant (ARM state, no VFP): the intrinsics whose code is ARMv6 ARM-state code with
++// no FP. Excluded: the FP ones (VFP registers and instructions), rbit (Integer/Long.reverse,
++// numberOfTrailingZeros), StringEquals (cbz) and SystemArrayCopy (not yet reviewed). An
++// excluded intrinsic stays a normal call, which is correct.
++static bool IsArmv6Intrinsic(Intrinsics intrinsic) {
++  switch (intrinsic) {
++    case Intrinsics::kIntegerNumberOfLeadingZeros:
++    case Intrinsics::kLongNumberOfLeadingZeros:
++    case Intrinsics::kIntegerReverseBytes:
++    case Intrinsics::kLongReverseBytes:
++    case Intrinsics::kShortReverseBytes:
++    case Intrinsics::kMathAbsInt:
++    case Intrinsics::kMathAbsLong:
++    case Intrinsics::kMathMinIntInt:
++    case Intrinsics::kMathMaxIntInt:
++    case Intrinsics::kMemoryPeekByte:
++    case Intrinsics::kMemoryPeekIntNative:
++    case Intrinsics::kMemoryPeekLongNative:
++    case Intrinsics::kMemoryPeekShortNative:
++    case Intrinsics::kMemoryPokeByte:
++    case Intrinsics::kMemoryPokeIntNative:
++    case Intrinsics::kMemoryPokeLongNative:
++    case Intrinsics::kMemoryPokeShortNative:
++    case Intrinsics::kThreadCurrentThread:
++    case Intrinsics::kUnsafeGet:
++    case Intrinsics::kUnsafeGetVolatile:
++    case Intrinsics::kUnsafeGetLong:
++    case Intrinsics::kUnsafeGetLongVolatile:
++    case Intrinsics::kUnsafeGetObject:
++    case Intrinsics::kUnsafeGetObjectVolatile:
++    case Intrinsics::kUnsafePut:
++    case Intrinsics::kUnsafePutOrdered:
++    case Intrinsics::kUnsafePutVolatile:
++    case Intrinsics::kUnsafePutObject:
++    case Intrinsics::kUnsafePutObjectOrdered:
++    case Intrinsics::kUnsafePutObjectVolatile:
++    case Intrinsics::kUnsafePutLong:
++    case Intrinsics::kUnsafePutLongOrdered:
++    case Intrinsics::kUnsafePutLongVolatile:
++    case Intrinsics::kUnsafeCASInt:
++    case Intrinsics::kUnsafeCASObject:
++    case Intrinsics::kStringCharAt:
++    case Intrinsics::kStringCompareTo:
++    case Intrinsics::kStringIndexOf:
++    case Intrinsics::kStringIndexOfAfter:
++    case Intrinsics::kStringNewStringFromBytes:
++    case Intrinsics::kStringNewStringFromChars:
++    case Intrinsics::kStringNewStringFromString:
++    case Intrinsics::kStringGetCharsNoCheck:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// ART_ARMV6_INTRINSICS_OFF (dex2oat's environment): "all", or a comma-separated list of
++// intrinsic names (as printed, e.g. "UnsafeCASInt,StringCharAt") to leave as calls (bisecting).
++static bool Armv6IntrinsicTurnedOff(Intrinsics intrinsic) {
++  static const char* const env = getenv("ART_ARMV6_INTRINSICS_OFF");
++  if (env == nullptr || env[0] == '\0') {
++    return false;
++  }
++  std::string list = std::string(",") + env + ",";
++  std::ostringstream name;
++  name << intrinsic;
++  return list == ",all," || list.find("," + name.str() + ",") != std::string::npos;
++}
++
+ bool IntrinsicLocationsBuilderARM::TryDispatch(HInvoke* invoke) {
+-  if (!kArmUsesThumb2) {
+-    // The ARMv6 variant: the intrinsics use Thumb-2/ARMv7 forms (cbz, IT, rbit, ldrexd loops,
+-    // literals) and VFP. None is enabled yet; the invoke is a normal call, which is correct.
++  if (!kArmUsesThumb2 &&
++      (!IsArmv6Intrinsic(invoke->GetIntrinsic()) || Armv6IntrinsicTurnedOff(invoke->GetIntrinsic()))) {
+     return false;
+   }
+   Dispatch(invoke);

@@ -1,0 +1,358 @@
+From 2b5c0073009fbc84ea72c06f898b48fb66f2c438 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 18:40:05 +0000
+Subject: [PATCH 03/20] ARM ISA features: ARMv6 variants (arm1136/arm1176),
+ armv7 and vfp bits
+
+ArmInstructionSetFeatures gains HasArmv7() (Thumb-2, movw/movt, bitfield
+ops, dmb) and HasVfp(). arm1136j-s, arm1136jf-s, arm1176jz-s and
+arm1176jzf-s map to -smp,-div,atomic_ldrd_strd,-armv7,-vfp (ldrd/strd are
+single-copy atomic on these uniprocessors with SCTLR.FI clear).
+
+The bitmap bits are inverted (kNoArmv7Bitfield, kNoVfpBitfield), so existing
+bitmaps still decode as ARMv7 + VFP, and the feature string only gains
+',-armv7,-vfp' when they are false: ARMv7 strings and bitmaps are unchanged.
+FromCpuInfo reads 'CPU architecture' and the vfp flag, FromHwcap reads
+AT_PLATFORM and HWCAP_VFP; FromCppDefines/FromAssembly report the ARMv6
+build itself. New gtest ArmV6FeaturesFromVariant.
+
+---
+ .../arch/arm/instruction_set_features_arm.cc  | 93 ++++++++++++++++---
+ .../arch/arm/instruction_set_features_arm.h   | 25 ++++-
+ .../arm/instruction_set_features_arm_test.cc  | 35 +++++++
+ 3 files changed, 138 insertions(+), 15 deletions(-)
+
+diff --git a/runtime/arch/arm/instruction_set_features_arm.cc b/runtime/arch/arm/instruction_set_features_arm.cc
+index 51f992b..6678bed 100644
+--- a/runtime/arch/arm/instruction_set_features_arm.cc
++++ b/runtime/arch/arm/instruction_set_features_arm.cc
+@@ -23,6 +23,7 @@
+ 
+ #include "signal.h"
+ #include <fstream>
++#include <stdlib.h>
+ 
+ #include "base/stringprintf.h"
+ #include "utils.h"  // For Trim.
+@@ -33,8 +34,29 @@ extern "C" bool artCheckForArmSdivInstruction();
+ 
+ namespace art {
+ 
++// The runtime itself is the ARMv6 soft-float build (ART_ARM_V6, see globals.h): what the compiler
++// defines and the assembly probes find describes an ARMv6 uniprocessor.
++#if defined(ART_ARM_V6) && defined(__arm__)
++static constexpr bool kArmV6Build = true;
++#else
++static constexpr bool kArmV6Build = false;
++#endif
++
+ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromVariant(
+     const std::string& variant, std::string* error_msg) {
++  // ARMv6 (ARM11) uniprocessors, e.g. the HTC Hero's ARM1136JF-S r1p2: no Thumb-2 or other ARMv7
++  // instructions and no sdiv. Managed code is ARM state and soft float (no VFP, even on the
++  // "f" parts). ldrd/strd are single-copy atomic on these uniprocessors (no other observer, and
++  // they are not abandoned mid-instruction for an interrupt while SCTLR.FI is clear).
++  static const char* arm_v6_variants[] = {
++      "arm1136j-s", "arm1136jf-s", "arm1176jz-s", "arm1176jzf-s"
++  };
++  if (FindVariantInArray(arm_v6_variants, arraysize(arm_v6_variants), variant)) {
++    return new ArmInstructionSetFeatures(/* smp */ false, /* has_div */ false,
++                                         /* has_atomic_ldrd_strd */ true,
++                                         /* has_armv7 */ false, /* has_vfp */ false);
++  }
++
+   // Assume all ARM processors are SMP.
+   // TODO: set the SMP support based on variant.
+   const bool smp = true;
+@@ -85,8 +107,7 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromVariant(
+         "arm9", "arm9e", "arm920", "arm920t", "arm922t", "arm946e-s", "arm966e-s", "arm968e-s",
+         "arm926ej-s", "arm940t", "arm9tdmi",
+         "arm10tdmi", "arm1020t", "arm1026ej-s", "arm10e", "arm1020e", "arm1022e",
+-        "arm1136j-s", "arm1136jf-s",
+-        "arm1156t2-s", "arm1156t2f-s", "arm1176jz-s", "arm1176jzf-s",
++        "arm1156t2-s", "arm1156t2f-s",
+         "cortex-a5", "cortex-a8", "cortex-a9", "cortex-a9-mp", "cortex-r4f",
+         "marvell-pj4", "mpcore", "mpcorenovfp"
+     };
+@@ -104,11 +125,13 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromBitmap(uint32_t
+   bool smp = (bitmap & kSmpBitfield) != 0;
+   bool has_div = (bitmap & kDivBitfield) != 0;
+   bool has_atomic_ldrd_strd = (bitmap & kAtomicLdrdStrdBitfield) != 0;
+-  return new ArmInstructionSetFeatures(smp, has_div, has_atomic_ldrd_strd);
++  bool has_armv7 = (bitmap & kNoArmv7Bitfield) == 0;
++  bool has_vfp = (bitmap & kNoVfpBitfield) == 0;
++  return new ArmInstructionSetFeatures(smp, has_div, has_atomic_ldrd_strd, has_armv7, has_vfp);
+ }
+ 
+ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCppDefines() {
+-  const bool smp = true;
++  const bool smp = !kArmV6Build;
+ #if defined(__ARM_ARCH_EXT_IDIV__)
+   const bool has_div = true;
+ #else
+@@ -119,7 +142,8 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCppDefines() {
+ #else
+   const bool has_lpae = false;
+ #endif
+-  return new ArmInstructionSetFeatures(smp, has_div, has_lpae);
++  return new ArmInstructionSetFeatures(smp, has_div, has_lpae || kArmV6Build,
++                                       /* has_armv7 */ !kArmV6Build, /* has_vfp */ !kArmV6Build);
+ }
+ 
+ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCpuInfo() {
+@@ -128,6 +152,8 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCpuInfo() {
+   bool smp = false;
+   bool has_lpae = false;
+   bool has_div = false;
++  bool has_armv7 = true;
++  bool has_vfp = true;
+ 
+   std::ifstream in("/proc/cpuinfo");
+   if (!in.fail()) {
+@@ -147,6 +173,15 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCpuInfo() {
+           if (line.find("lpae") != std::string::npos) {
+             has_lpae = true;
+           }
++          if (line.find(" vfp") == std::string::npos) {
++            has_vfp = false;
++          }
++        } else if (line.find("CPU architecture") != std::string::npos) {
++          // "CPU architecture: 6TEJ" on ARM11, "7" on ARMv7 cores.
++          size_t colon = line.find(':');
++          if (colon != std::string::npos && atoi(line.c_str() + colon + 1) < 7) {
++            has_armv7 = false;
++          }
+         } else if (line.find("processor") != std::string::npos &&
+             line.find(": 1") != std::string::npos) {
+           smp = true;
+@@ -157,7 +192,9 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromCpuInfo() {
+   } else {
+     LOG(ERROR) << "Failed to open /proc/cpuinfo";
+   }
+-  return new ArmInstructionSetFeatures(smp, has_div, has_lpae);
++  // On ARMv6 uniprocessors ldrd/strd are single-copy atomic (see FromVariant).
++  return new ArmInstructionSetFeatures(smp, has_div, has_lpae || (!has_armv7 && !smp),
++                                       has_armv7, has_vfp);
+ }
+ 
+ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromHwcap() {
+@@ -165,6 +202,8 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromHwcap() {
+ 
+   bool has_div = false;
+   bool has_lpae = false;
++  bool has_armv7 = true;
++  bool has_vfp = true;
+ 
+ #if defined(__ANDROID__) && defined(__arm__)
+   uint64_t hwcaps = getauxval(AT_HWCAP);
+@@ -178,9 +217,18 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromHwcap() {
+   if ((hwcaps & HWCAP_LPAE) != 0) {
+     has_lpae = true;
+   }
++  if ((hwcaps & HWCAP_VFP) == 0) {
++    has_vfp = false;
++  }
++  // AT_PLATFORM is "v6l" on ARM11 and "v7l" on ARMv7 (the kernel's elf_platform).
++  const char* platform = reinterpret_cast<const char*>(getauxval(AT_PLATFORM));
++  if (platform != nullptr && platform[0] == 'v' && atoi(platform + 1) < 7) {
++    has_armv7 = false;
++  }
+ #endif
+ 
+-  return new ArmInstructionSetFeatures(smp, has_div, has_lpae);
++  return new ArmInstructionSetFeatures(smp, has_div, has_lpae || (!has_armv7 && !smp),
++                                       has_armv7, has_vfp);
+ }
+ 
+ // A signal handler called by a fault for an illegal instruction.  We record the fact in r0
+@@ -199,7 +247,7 @@ static void bad_divide_inst_handle(int signo ATTRIBUTE_UNUSED, siginfo_t* si ATT
+ }
+ 
+ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromAssembly() {
+-  const bool smp = true;
++  const bool smp = !kArmV6Build;
+ 
+   // See if have a sdiv instruction.  Register a signal handler and try to execute an sdiv
+   // instruction.  If we get a SIGILL then it's not supported.
+@@ -225,7 +273,8 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromAssembly() {
+ #else
+   const bool has_lpae = false;
+ #endif
+-  return new ArmInstructionSetFeatures(smp, has_div, has_lpae);
++  return new ArmInstructionSetFeatures(smp, has_div, has_lpae || kArmV6Build,
++                                       /* has_armv7 */ !kArmV6Build, /* has_vfp */ !kArmV6Build);
+ }
+ 
+ bool ArmInstructionSetFeatures::Equals(const InstructionSetFeatures* other) const {
+@@ -235,13 +284,17 @@ bool ArmInstructionSetFeatures::Equals(const InstructionSetFeatures* other) cons
+   const ArmInstructionSetFeatures* other_as_arm = other->AsArmInstructionSetFeatures();
+   return IsSmp() == other_as_arm->IsSmp() &&
+       has_div_ == other_as_arm->has_div_ &&
+-      has_atomic_ldrd_strd_ == other_as_arm->has_atomic_ldrd_strd_;
++      has_atomic_ldrd_strd_ == other_as_arm->has_atomic_ldrd_strd_ &&
++      has_armv7_ == other_as_arm->has_armv7_ &&
++      has_vfp_ == other_as_arm->has_vfp_;
+ }
+ 
+ uint32_t ArmInstructionSetFeatures::AsBitmap() const {
+   return (IsSmp() ? kSmpBitfield : 0) |
+       (has_div_ ? kDivBitfield : 0) |
+-      (has_atomic_ldrd_strd_ ? kAtomicLdrdStrdBitfield : 0);
++      (has_atomic_ldrd_strd_ ? kAtomicLdrdStrdBitfield : 0) |
++      (has_armv7_ ? 0 : kNoArmv7Bitfield) |
++      (has_vfp_ ? 0 : kNoVfpBitfield);
+ }
+ 
+ std::string ArmInstructionSetFeatures::GetFeatureString() const {
+@@ -261,6 +314,12 @@ std::string ArmInstructionSetFeatures::GetFeatureString() const {
+   } else {
+     result += ",-atomic_ldrd_strd";
+   }
++  if (!has_armv7_) {
++    result += ",-armv7";
++  }
++  if (!has_vfp_) {
++    result += ",-vfp";
++  }
+   return result;
+ }
+ 
+@@ -268,6 +327,8 @@ const InstructionSetFeatures* ArmInstructionSetFeatures::AddFeaturesFromSplitStr
+     const bool smp, const std::vector<std::string>& features, std::string* error_msg) const {
+   bool has_atomic_ldrd_strd = has_atomic_ldrd_strd_;
+   bool has_div = has_div_;
++  bool has_armv7 = has_armv7_;
++  bool has_vfp = has_vfp_;
+   for (auto i = features.begin(); i != features.end(); i++) {
+     std::string feature = Trim(*i);
+     if (feature == "div") {
+@@ -278,12 +339,20 @@ const InstructionSetFeatures* ArmInstructionSetFeatures::AddFeaturesFromSplitStr
+       has_atomic_ldrd_strd = true;
+     } else if (feature == "-atomic_ldrd_strd") {
+       has_atomic_ldrd_strd = false;
++    } else if (feature == "armv7") {
++      has_armv7 = true;
++    } else if (feature == "-armv7") {
++      has_armv7 = false;
++    } else if (feature == "vfp") {
++      has_vfp = true;
++    } else if (feature == "-vfp") {
++      has_vfp = false;
+     } else {
+       *error_msg = StringPrintf("Unknown instruction set feature: '%s'", feature.c_str());
+       return nullptr;
+     }
+   }
+-  return new ArmInstructionSetFeatures(smp, has_div, has_atomic_ldrd_strd);
++  return new ArmInstructionSetFeatures(smp, has_div, has_atomic_ldrd_strd, has_armv7, has_vfp);
+ }
+ 
+ }  // namespace art
+diff --git a/runtime/arch/arm/instruction_set_features_arm.h b/runtime/arch/arm/instruction_set_features_arm.h
+index 221bf1f..235a2fe 100644
+--- a/runtime/arch/arm/instruction_set_features_arm.h
++++ b/runtime/arch/arm/instruction_set_features_arm.h
+@@ -53,7 +53,8 @@ class ArmInstructionSetFeatures FINAL : public InstructionSetFeatures {
+ 
+   uint32_t AsBitmap() const OVERRIDE;
+ 
+-  // Return a string of the form "div,lpae" or "none".
++  // Return a string of the form "smp,div,atomic_ldrd_strd", with ",-armv7,-vfp" appended for
++  // the ARMv6 variant only (ARMv7 strings are unchanged).
+   std::string GetFeatureString() const OVERRIDE;
+ 
+   // Is the divide instruction feature enabled?
+@@ -67,6 +68,17 @@ class ArmInstructionSetFeatures FINAL : public InstructionSetFeatures {
+     return has_atomic_ldrd_strd_;
+   }
+ 
++  // Are the ARMv7 additions available: Thumb-2, movw/movt, ubfx/sbfx/bfi/bfc, dmb/dsb/isb?
++  // False for the ARMv6 variant (ARM1136/ARM1176), which must run ARM-state ARMv6 code only.
++  bool HasArmv7() const {
++    return has_armv7_;
++  }
++
++  // Is VFP available to managed code? False for the ARMv6 soft-float variant.
++  bool HasVfp() const {
++    return has_vfp_;
++  }
++
+   virtual ~ArmInstructionSetFeatures() {}
+ 
+  protected:
+@@ -76,9 +88,11 @@ class ArmInstructionSetFeatures FINAL : public InstructionSetFeatures {
+                                  std::string* error_msg) const OVERRIDE;
+ 
+  private:
+-  ArmInstructionSetFeatures(bool smp, bool has_div, bool has_atomic_ldrd_strd)
++  ArmInstructionSetFeatures(bool smp, bool has_div, bool has_atomic_ldrd_strd,
++                            bool has_armv7 = true, bool has_vfp = true)
+       : InstructionSetFeatures(smp),
+-        has_div_(has_div), has_atomic_ldrd_strd_(has_atomic_ldrd_strd) {
++        has_div_(has_div), has_atomic_ldrd_strd_(has_atomic_ldrd_strd),
++        has_armv7_(has_armv7), has_vfp_(has_vfp) {
+   }
+ 
+   // Bitmap positions for encoding features as a bitmap.
+@@ -86,10 +100,15 @@ class ArmInstructionSetFeatures FINAL : public InstructionSetFeatures {
+     kSmpBitfield = 1,
+     kDivBitfield = 2,
+     kAtomicLdrdStrdBitfield = 4,
++    // Inverted, so that bitmaps written before these bits existed still mean ARMv7 + VFP.
++    kNoArmv7Bitfield = 8,
++    kNoVfpBitfield = 16,
+   };
+ 
+   const bool has_div_;
+   const bool has_atomic_ldrd_strd_;
++  const bool has_armv7_;
++  const bool has_vfp_;
+ 
+   DISALLOW_COPY_AND_ASSIGN(ArmInstructionSetFeatures);
+ };
+diff --git a/runtime/arch/arm/instruction_set_features_arm_test.cc b/runtime/arch/arm/instruction_set_features_arm_test.cc
+index 44b1640..612729c 100644
+--- a/runtime/arch/arm/instruction_set_features_arm_test.cc
++++ b/runtime/arch/arm/instruction_set_features_arm_test.cc
+@@ -20,6 +20,41 @@
+ 
+ namespace art {
+ 
++TEST(ArmInstructionSetFeaturesTest, ArmV6FeaturesFromVariant) {
++  // ARM1136JF-S (HTC Hero): ARMv6 uniprocessor, no ARMv7/Thumb-2, no VFP for managed code.
++  std::string error_msg;
++  std::unique_ptr<const InstructionSetFeatures> arm11_features(
++      InstructionSetFeatures::FromVariant(kArm, "arm1136jf-s", &error_msg));
++  ASSERT_TRUE(arm11_features.get() != nullptr) << error_msg;
++  const ArmInstructionSetFeatures* arm11 = arm11_features->AsArmInstructionSetFeatures();
++  EXPECT_FALSE(arm11->IsSmp());
++  EXPECT_FALSE(arm11->HasDivideInstruction());
++  EXPECT_TRUE(arm11->HasAtomicLdrdAndStrd());
++  EXPECT_FALSE(arm11->HasArmv7());
++  EXPECT_FALSE(arm11->HasVfp());
++  EXPECT_STREQ("-smp,-div,atomic_ldrd_strd,-armv7,-vfp", arm11->GetFeatureString().c_str());
++  EXPECT_EQ(arm11->AsBitmap(), 0x1cU);
++
++  // The bitmap and the feature string round-trip.
++  std::unique_ptr<const InstructionSetFeatures> from_bitmap(
++      ArmInstructionSetFeatures::FromBitmap(0x1c));
++  EXPECT_TRUE(from_bitmap->Equals(arm11_features.get()));
++  std::unique_ptr<const InstructionSetFeatures> base(
++      InstructionSetFeatures::FromVariant(kArm, "arm7", &error_msg));
++  ASSERT_TRUE(base.get() != nullptr) << error_msg;
++  std::unique_ptr<const InstructionSetFeatures> from_string(
++      base->AddFeaturesFromString("-smp,atomic_ldrd_strd,-armv7,-vfp", &error_msg));
++  ASSERT_TRUE(from_string.get() != nullptr) << error_msg;
++  EXPECT_TRUE(from_string->Equals(arm11_features.get()));
++  EXPECT_FALSE(from_string->Equals(base.get()));
++
++  // Old bitmaps (no ARMv7/VFP bits) still mean ARMv7 + VFP.
++  std::unique_ptr<const InstructionSetFeatures> old_bitmap(
++      ArmInstructionSetFeatures::FromBitmap(7));
++  EXPECT_TRUE(old_bitmap->AsArmInstructionSetFeatures()->HasArmv7());
++  EXPECT_TRUE(old_bitmap->AsArmInstructionSetFeatures()->HasVfp());
++}
++
+ TEST(ArmInstructionSetFeaturesTest, ArmFeaturesFromVariant) {
+   // Build features for a 32-bit ARM krait processor.
+   std::string error_msg;

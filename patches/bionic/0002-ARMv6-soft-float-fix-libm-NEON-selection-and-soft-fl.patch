@@ -1,0 +1,49 @@
+From 27e7972b9050ea0512504ef08402d12eb00e917f Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:22:18 +0000
+Subject: [PATCH 2/2] ARMv6 soft-float: fix libm NEON selection and soft-float
+ setjmp test
+
+---
+ libm/Android.mk       | 5 +++--
+ tests/setjmp_test.cpp | 4 ++--
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/libm/Android.mk b/libm/Android.mk
+index 6575e1e..e18f2b5 100644
+--- a/libm/Android.mk
++++ b/libm/Android.mk
+@@ -278,8 +278,9 @@ else
+ arch_variant := $(TARGET_ARCH_VARIANT)
+ endif
+ 
+-# Use the C version on armv7-a since it doesn't support neon instructions.
+-ifneq ($(arch_variant),armv7-a)
++# Use the C version unless the variant has NEON (armv7-a, armv6 and armv5te
++# don't). Matches Android.bp, which only uses these for armv7_a_neon.
++ifeq ($(arch_variant),armv7-a-neon)
+ LOCAL_SRC_FILES_arm += \
+     arm/sqrt.S \
+     arm/floor.S \
+diff --git a/tests/setjmp_test.cpp b/tests/setjmp_test.cpp
+index b7e856f..b8033bc 100644
+--- a/tests/setjmp_test.cpp
++++ b/tests/setjmp_test.cpp
+@@ -177,7 +177,7 @@ TEST(setjmp, sigsetjmp_1_signal_mask) {
+     EXPECT_EQ(10.0, GET_FREG(10)); EXPECT_EQ(11.0, GET_FREG(11)); \
+     EXPECT_EQ(12.0, GET_FREG(12)); EXPECT_EQ(13.0, GET_FREG(13)); \
+     EXPECT_EQ(14.0, GET_FREG(14)); EXPECT_EQ(15.0, GET_FREG(15));
+-#elif defined(__arm__)
++#elif defined(__arm__) && !defined(__SOFTFP__)
+ #define SET_FREG(n, v) \
+   ({ const double _v{v}; asm volatile("fcpyd d"#n ", %P0" : : "w"(_v) : "d"#n); })
+ #define SET_FREGS \
+@@ -193,7 +193,7 @@ TEST(setjmp, sigsetjmp_1_signal_mask) {
+     EXPECT_EQ(12.0, GET_FREG(12)); EXPECT_EQ(13.0, GET_FREG(13)); \
+     EXPECT_EQ(14.0, GET_FREG(14)); EXPECT_EQ(15.0, GET_FREG(15));
+ #else
+-/* The other architectures don't save/restore fp registers. */
++/* The other architectures (and soft-float ARM) don't save/restore fp registers. */
+ #define SET_FREGS
+ #define CLEAR_FREGS
+ #define CHECK_FREGS

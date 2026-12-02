@@ -1,0 +1,52 @@
+From 8ff46a440be2ee9b7320bd723169054b8056b5a4 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 13:28:59 +0000
+Subject: [PATCH 4/6] WindowStateAnimator: with ro.hero.nohwui,
+ hardware-accelerated windows keep their format
+
+Every window of an app that targets API 14+ carries FLAG_HARDWARE_ACCELERATED,
+and WindowStateAnimator gave all of them a translucent surface (RGBA_8888),
+which GL rendering needs. With ro.hero.nohwui (no OpenGL ES 2.0: every
+window is drawn in software, DisplayListCanvas unavailable) that only costs:
+32-bit buffers and per-pixel blending in composition. hero-art s6-b11:
+Calculator stayed RGBA_8888 although SurfaceFlinger gives opaque windows
+RGB_565 under ro.hero.rgb565. Under ro.hero.nohwui, ignore the flag here.
+
+---
+ .../java/com/android/server/wm/WindowStateAnimator.java  | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/services/core/java/com/android/server/wm/WindowStateAnimator.java b/services/core/java/com/android/server/wm/WindowStateAnimator.java
+index ec3208b3..084034f8 100644
+--- a/services/core/java/com/android/server/wm/WindowStateAnimator.java
++++ b/services/core/java/com/android/server/wm/WindowStateAnimator.java
+@@ -78,6 +78,11 @@ import java.io.PrintWriter;
+  * Keep track of animations and surface operations for a single WindowState.
+  **/
+ class WindowStateAnimator {
++    // ro.hero.nohwui (devices without OpenGL ES 2.0, which draw every window in software): a window's
++    // FLAG_HARDWARE_ACCELERATED no longer forces a translucent (RGBA_8888) surface, which only GL rendering
++    // needs. Opaque windows then get the format they ask for (RGB_565 with ro.hero.rgb565 in SurfaceFlinger).
++    private static final boolean NO_HWUI = android.os.SystemProperties.getBoolean("ro.hero.nohwui", false);
++
+     static final String TAG = TAG_WITH_CLASS_NAME ? "WindowStateAnimator" : TAG_WM;
+     static final int WINDOW_FREEZE_LAYER = TYPE_LAYER_MULTIPLIER * 200;
+ 
+@@ -732,7 +737,7 @@ class WindowStateAnimator {
+         // Set up surface control with initial size.
+         try {
+ 
+-            final boolean isHwAccelerated = (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
++            final boolean isHwAccelerated = !NO_HWUI && (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
+             final int format = isHwAccelerated ? PixelFormat.TRANSLUCENT : attrs.format;
+             if (!PixelFormat.formatHasAlpha(attrs.format)
+                     // Don't make surface with surfaceInsets opaque as they display a
+@@ -1690,7 +1695,7 @@ class WindowStateAnimator {
+             return false;
+         }
+         final LayoutParams attrs = mWin.getAttrs();
+-        final boolean isHwAccelerated = (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
++        final boolean isHwAccelerated = !NO_HWUI && (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
+         final int format = isHwAccelerated ? PixelFormat.TRANSLUCENT : attrs.format;
+         if (format == mSurfaceFormat) {
+             setOpaqueLocked(!PixelFormat.formatHasAlpha(attrs.format));

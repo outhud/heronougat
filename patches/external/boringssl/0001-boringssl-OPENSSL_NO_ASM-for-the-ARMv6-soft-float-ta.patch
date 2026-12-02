@@ -1,0 +1,37 @@
+From a2fc0e1f1022a4e981eb2730b2f21cb4514cb513 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 19:45:53 +0000
+Subject: [PATCH] boringssl: OPENSSL_NO_ASM for the ARMv6 soft-float target
+ (TARGET_ARCH_VARIANT=armv6)
+
+The linux-arm perlasm files carry NEON, ARMv8-crypto and Thumb-2 routines
+next to the ARMv4 ones (__ARM_MAX_ARCH__ is 8 in arm_arch.h), so libcrypto.so
+failed the hero-art ISA gate (6,313 violations; the generic routines only had
+nop {0} padding). On the HTC Hero (ARM1136JF-S, ARMv6, no VFP/NEON) build
+the portable C implementations only: libcrypto, libssl and bssl are then
+gate-clean, bssl md5/sha1/sha224/sha256/sha384/sha512sum match the host's,
+and bssl speed runs every algorithm under qemu -cpu arm1136,vfp=off.
+
+---
+ crypto-sources.mk | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crypto-sources.mk b/crypto-sources.mk
+index a5b8ba3..b1c31d5 100644
+--- a/crypto-sources.mk
++++ b/crypto-sources.mk
+@@ -10,7 +10,14 @@ LOCAL_SRC_FILES_linux_x86_64 := $(linux_x86_64_sources)
+ else
+ LOCAL_SRC_FILES_x86 := $(linux_x86_sources)
+ LOCAL_SRC_FILES_x86_64 := $(linux_x86_64_sources)
++ifeq ($(TARGET_ARCH_VARIANT),armv6)
++# ARMv6 soft float (HTC Hero, ARM1136JF-S): the linux-arm perlasm files also carry NEON,
++# ARMv8-crypto and Thumb-2 routines (__ARM_MAX_ARCH__ is 8), chosen at run time from hwcaps.
++# Build the portable C implementations only, so libcrypto holds no ARMv7/VFP/NEON code at all.
++LOCAL_CFLAGS_arm += -DOPENSSL_NO_ASM
++else
+ LOCAL_SRC_FILES_arm := $(linux_arm_sources)
++endif
+ LOCAL_SRC_FILES_arm64 := $(linux_aarch64_sources)
+ endif
+ LOCAL_SRC_FILES += $(crypto_sources)

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 10 (D90): GPS in the modem (gps.hero, standalone + XTRA). -->
+<permissions>
+    <feature name="android.hardware.location" />
+    <feature name="android.hardware.location.gps" />
+</permissions>

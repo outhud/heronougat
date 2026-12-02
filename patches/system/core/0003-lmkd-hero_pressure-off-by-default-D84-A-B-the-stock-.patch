@@ -1,0 +1,39 @@
+From 7ac01247d3efd8f2aea23975b453535e045f9eff Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 15:50:29 +0000
+Subject: [PATCH 3/4] lmkd: hero_pressure off by default (D84 A/B: the stock
+ path keeps more apps cached once the crash loops are fixed)
+
+---
+ lmkd/lmkd.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/lmkd/lmkd.c b/lmkd/lmkd.c
+index 019aa7a..d39cba8 100644
+--- a/lmkd/lmkd.c
++++ b/lmkd/lmkd.c
+@@ -71,10 +71,13 @@ static int mpevfd;
+  * Hero (ARMv6, 225 MB, kernel 7.3 without the in-kernel lowmemorykiller; hero-art stage 7, D84): the
+  * memcg path below kills only when free AND file pages are both under minfree. With 8 apps started the phone
+  * sat at ~100 MB of file pages that were the thrashing working set, zram full, load 7, and nothing was killed.
+- * ro.lmk.hero_pressure (default 1) adds: a "critical" pressure event, or a "low" one with swap nearly full,
++ * ro.lmk.hero_pressure=1 adds: a "critical" pressure event, or a "low" one with swap nearly full,
+  * kills the least important cached process (adj >= 900, then 800, then 700), whatever the file count.
++ * Default OFF (D84 A/B, 6 apps, two RAM banks): that sitting turned out to be Launcher3/Music crash loops; with
++ * them fixed the stock path kept all 6 apps cached (round 3 median launch 2.1 s) while hero_pressure killed
++ * 17-20 times (4-5 cached, 8-9 s, +50 % file refaults). Kept as an opt-in for heavier loads.
+  */
+-static int hero_pressure = 1;
++static int hero_pressure = 0;
+ static int mpevfd_crit = -1;
+ #define HERO_KILL_ADJS { 900, 800, 700 }
+ 
+@@ -840,7 +843,7 @@ static int init(void) {
+         ret = init_mp(MEMPRESSURE_WATCH_LEVEL, (void *)&mp_event);
+         if (ret)
+             ALOGE("Kernel does not support memory pressure events or in-kernel low memory killer");
+-        hero_pressure = property_get_bool("ro.lmk.hero_pressure", true);
++        hero_pressure = property_get_bool("ro.lmk.hero_pressure", false);
+         if (hero_pressure && init_mp("critical", (void *)&mp_event_crit))
+             ALOGE("hero_pressure: no critical pressure event");
+         ALOGI("hero_pressure %s", hero_pressure ? "on" : "off");

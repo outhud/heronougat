@@ -1,0 +1,159 @@
+From 3c71a69ed887529e10d146e7d4bc858e81302966 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:15:04 +0000
+Subject: [PATCH 01/23] ARMv6 soft-float (HTC Hero, ARM1136JF-S r1p2) target
+ support
+
+---
+ core/combo/TARGET_linux-arm.mk             |  5 +++++
+ core/combo/arch/arm/armv6.mk               | 18 ++++++++++++++++++
+ target/board/generic_armv6/AndroidBoard.mk | 17 +++++++++++++++++
+ target/board/generic_armv6/BoardConfig.mk  |  8 ++++++++
+ target/board/generic_armv6/device.mk       | 17 +++++++++++++++++
+ target/board/generic_armv6/system.prop     |  6 ++++++
+ target/product/AndroidProducts.mk          |  1 +
+ target/product/aosp_armv6.mk               |  6 ++++++
+ 8 files changed, 78 insertions(+)
+ create mode 100644 core/combo/arch/arm/armv6.mk
+ create mode 100644 target/board/generic_armv6/AndroidBoard.mk
+ create mode 100644 target/board/generic_armv6/BoardConfig.mk
+ create mode 100644 target/board/generic_armv6/device.mk
+ create mode 100644 target/board/generic_armv6/system.prop
+ create mode 100644 target/product/aosp_armv6.mk
+
+diff --git a/core/combo/TARGET_linux-arm.mk b/core/combo/TARGET_linux-arm.mk
+index 510aae5..e740a94 100644
+--- a/core/combo/TARGET_linux-arm.mk
++++ b/core/combo/TARGET_linux-arm.mk
+@@ -96,6 +96,11 @@ ifeq ($(FORCE_ARM_DEBUGGING),true)
+   $(combo_2nd_arch_prefix)TARGET_thumb_CFLAGS += -marm -fno-omit-frame-pointer
+ endif
+ 
++# ARMv6 (no Thumb-2): build modules that ask for thumb as ARM, keeping -Os.
++ifeq ($(ARCH_ARM_FORCE_ARM_MODE),true)
++  $(combo_2nd_arch_prefix)TARGET_thumb_CFLAGS := $(filter-out -mthumb,$($(combo_2nd_arch_prefix)TARGET_thumb_CFLAGS)) -marm
++endif
++
+ $(combo_2nd_arch_prefix)TARGET_GLOBAL_CFLAGS += \
+ 			-msoft-float \
+ 			-ffunction-sections \
+diff --git a/core/combo/arch/arm/armv6.mk b/core/combo/arch/arm/armv6.mk
+new file mode 100644
+index 0000000..281765e
+--- /dev/null
++++ b/core/combo/arch/arm/armv6.mk
+@@ -0,0 +1,18 @@
++# Configuration for Linux on ARM.
++# Generating binaries for ARMv6 (ARM1136JF-S r1p2, HTC Hero) with no VFP.
++# The CPU runs the v6K exclusives (ldrex{b,h,d}/strex{b,h,d}/clrex), measured
++# on the device; it has no Thumb-2, so all code is built in ARM state.
++#
++ARCH_ARM_HAVE_ARMV7A            := false
++ARCH_ARM_HAVE_VFP               := false
++# Read by TARGET_linux-arm.mk: build "thumb" modules as ARM. Thumb-1 is legal on
++# ARMv6 but clang 3.8 lowers every atomic there to libatomic IFUNC calls.
++ARCH_ARM_FORCE_ARM_MODE         := true
++
++arch_variant_cflags := \
++    -march=armv6 \
++    -mtune=arm1136j-s \
++    -mfloat-abi=soft
++
++arch_variant_ldflags := \
++	-Wl,--no-fix-cortex-a8
+diff --git a/target/board/generic_armv6/AndroidBoard.mk b/target/board/generic_armv6/AndroidBoard.mk
+new file mode 100644
+index 0000000..7daff27
+--- /dev/null
++++ b/target/board/generic_armv6/AndroidBoard.mk
+@@ -0,0 +1,17 @@
++#
++# Copyright (C) 2011 The Android Open Source Project
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#      http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++-include build/target/board/generic/AndroidBoard.mk
+diff --git a/target/board/generic_armv6/BoardConfig.mk b/target/board/generic_armv6/BoardConfig.mk
+new file mode 100644
+index 0000000..6566fcf
+--- /dev/null
++++ b/target/board/generic_armv6/BoardConfig.mk
+@@ -0,0 +1,8 @@
++# ARMv6, soft-float board for the HTC Hero ART work (ARM1136JF-S r1p2, no VFP).
++include build/target/board/generic/BoardConfig.mk
++
++TARGET_ARCH_VARIANT := armv6
++TARGET_CPU_VARIANT := generic
++TARGET_CPU_ABI := armeabi
++TARGET_CPU_ABI2 :=
++WITH_DEXPREOPT := false
+diff --git a/target/board/generic_armv6/device.mk b/target/board/generic_armv6/device.mk
+new file mode 100644
+index 0000000..7c4aaf2
+--- /dev/null
++++ b/target/board/generic_armv6/device.mk
+@@ -0,0 +1,17 @@
++#
++# Copyright (C) 2011 The Android Open Source Project
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#      http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++include build/target/board/generic/device.mk
+diff --git a/target/board/generic_armv6/system.prop b/target/board/generic_armv6/system.prop
+new file mode 100644
+index 0000000..137a0f9
+--- /dev/null
++++ b/target/board/generic_armv6/system.prop
+@@ -0,0 +1,6 @@
++#
++# system.prop for generic sdk
++#
++
++rild.libpath=/system/lib/libreference-ril.so
++rild.libargs=-d /dev/ttyS0
+diff --git a/target/product/AndroidProducts.mk b/target/product/AndroidProducts.mk
+index 69edc72..9b5554a 100644
+--- a/target/product/AndroidProducts.mk
++++ b/target/product/AndroidProducts.mk
+@@ -51,6 +51,7 @@ PRODUCT_MAKEFILES := \
+     $(LOCAL_DIR)/generic_x86.mk \
+     $(LOCAL_DIR)/generic_mips.mk \
+     $(LOCAL_DIR)/aosp_arm.mk \
++    $(LOCAL_DIR)/aosp_armv6.mk \
+     $(LOCAL_DIR)/full.mk \
+     $(LOCAL_DIR)/aosp_x86.mk \
+     $(LOCAL_DIR)/full_x86.mk \
+diff --git a/target/product/aosp_armv6.mk b/target/product/aosp_armv6.mk
+new file mode 100644
+index 0000000..0f6e519
+--- /dev/null
++++ b/target/product/aosp_armv6.mk
+@@ -0,0 +1,6 @@
++# ARMv6 soft-float product (HTC Hero ART work). Like aosp_arm, on generic_armv6.
++$(call inherit-product, $(SRC_TARGET_DIR)/product/full.mk)
++
++PRODUCT_NAME := aosp_armv6
++PRODUCT_DEVICE := generic_armv6
++PRODUCT_BRAND := generic_armv6

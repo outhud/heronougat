@@ -1,0 +1,149 @@
+From fcdc99efeebbc56e23071a95cb3df784bc5cc4f5 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:42:01 +0000
+Subject: [PATCH] reference-ril/libril: run on the HTC Hero's modem (SMD AT
+ port)
+
+- reference-ril: raw termios on any tty (was /dev/ttyS* only; /dev/smd0 echoed replies back to the modem)
+- reference-ril: SIM status, SIM I/O, IMSI, IMEI(SV), device identity and baseband version are served with the
+  radio off (the MSM7200A reads the SIM at AT+CFUN=0)
+- reference-ril: pollSIMState checked RADIO_STATE_SIM_NOT_READY, which 7.1 never sets (dead code; onSIMReady's
+  AT+CSMS/AT+CNMI for incoming SMS never ran); now polls unless the radio is unavailable, and once at init
+- reference-ril: parseRegistrationState allocates at least 4 entries: an unregistered "+CREG: 2,0" overran the
+  heap (calloc(commas + 1) = 2 ints, resp[2] written) and rild crashed in at_response_free every few seconds
+- reference-ril: data calls refused unless ro.hero.ril.data is set (the stock code dials ATD*99***1# on the only
+  AT port; the data channel is a later step)
+- libril: an implicit SIM_STATUS_CHANGED on each new framework connection (the vendor RIL's one is lost when sent
+  before the framework connects, and 7.1 asks for the SIM status by itself only once the radio is on)
+---
+ libril/ril.cpp                |  7 ++++++
+ reference-ril/reference-ril.c | 44 +++++++++++++++++++++++++++++------
+ 2 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/libril/ril.cpp b/libril/ril.cpp
+index 0803563..f8247bc 100644
+--- a/libril/ril.cpp
++++ b/libril/ril.cpp
+@@ -4254,6 +4254,13 @@ static void onNewCommandConnect(RIL_SOCKET_ID socket_id) {
+     RIL_UNSOL_RESPONSE(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED,
+                                     NULL, 0, socket_id);
+ 
++    // hero: and an implicit SIM status change. A vendor RIL reports the SIM as soon as it has read it, often before
++    // the framework has connected (that unsol is then dropped); 7.1's UiccController asks for the SIM status by
++    // itself only once the radio is on (or on an encrypted device), so with the radio off (airplane mode) the SIM
++    // stayed "NOT_READY" (hero-art s11-ril2).
++    RIL_UNSOL_RESPONSE(RIL_UNSOL_RESPONSE_SIM_STATUS_CHANGED,
++                                    NULL, 0, socket_id);
++
+     // Send last NITZ time data, in case it was missed
+     if (s_lastNITZTimeData != NULL) {
+         sendResponseRaw(s_lastNITZTimeData, s_lastNITZTimeDataSize, socket_id);
+diff --git a/reference-ril/reference-ril.c b/reference-ril/reference-ril.c
+index 089100f..1dcb744 100644
+--- a/reference-ril/reference-ril.c
++++ b/reference-ril/reference-ril.c
+@@ -36,6 +36,7 @@
+ #include <cutils/sockets.h>
+ #include <termios.h>
+ #include <sys/system_properties.h>
++#include <cutils/properties.h>
+ 
+ #include "ril.h"
+ #include "hardware/qemu_pipe.h"
+@@ -1246,7 +1247,10 @@ static int parseRegistrationState(char *str, int *type, int *items, int **respon
+         if (*p == ',') commas++;
+     }
+ 
+-    resp = (int *)calloc(commas + 1, sizeof(int));
++    /* hero: at least 4 entries. The 0- and 1-comma cases below write resp[1] and resp[2]; with calloc(commas + 1)
++     * an unregistered "+CREG: 2,0" overran the heap and rild crashed (SIGSEGV in at_response_free) every few
++     * seconds, restarting the radio before it could register (hero-art s11-radio1; fixed the same way upstream) */
++    resp = (int *)calloc(commas + 1 < 4 ? 4 : commas + 1, sizeof(int));
+     if (!resp) goto error;
+     switch (commas) {
+         case 0: /* +CREG: <stat> */
+@@ -1650,6 +1654,15 @@ static void requestSetupDataCall(void *data, size_t datalen, RIL_Token t)
+ 
+     apn = ((const char **)data)[2];
+ 
++    /* hero: no mobile data path yet. The stock code dials ATD*99***1# on the one AT port (/dev/smd0), which would
++     * turn it into a PPP data line and cut calls/SMS off from the RIL. Data needs its own channel (the modem's
++     * SMD_DATA5 rmnet, a later step); until then every data call is refused here, whatever the APN or setting. */
++    if (!property_get_bool("ro.hero.ril.data", false)) {
++        RLOGW("hero: setup data call refused (no data channel yet; ro.hero.ril.data)");
++        RIL_onRequestComplete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
++        return;
++    }
++
+ #ifdef USE_TI_COMMANDS
+     // Config for multislot class 10 (probably default anyway eh?)
+     err = at_send_command("AT%CPRIM=\"GMM\",\"CONFIG MULTISLOT_CLASS=<10>\"",
+@@ -2014,10 +2027,18 @@ onRequest (int request, void *data, size_t datalen, RIL_Token t)
+ 
+     /* Ignore all non-power requests when RADIO_STATE_OFF
+      * (except RIL_REQUEST_GET_SIM_STATUS)
++     * hero: the MSM7200A modem reads the SIM with the radio off (AT+CFUN=0: +CPIN READY, +CIMI, +CRSM), so the
++     * SIM and identity reads are served too; Android then shows the SIM (operator, number) in airplane mode.
+      */
+     if (sState == RADIO_STATE_OFF
+         && !(request == RIL_REQUEST_RADIO_POWER
+-            || request == RIL_REQUEST_GET_SIM_STATUS)
++            || request == RIL_REQUEST_GET_SIM_STATUS
++            || request == RIL_REQUEST_SIM_IO
++            || request == RIL_REQUEST_GET_IMSI
++            || request == RIL_REQUEST_GET_IMEI
++            || request == RIL_REQUEST_GET_IMEISV
++            || request == RIL_REQUEST_DEVICE_IDENTITY
++            || request == RIL_REQUEST_BASEBAND_VERSION)
+     ) {
+         RIL_onRequestComplete(t, RIL_E_RADIO_NOT_AVAILABLE, NULL, 0);
+         return;
+@@ -2581,7 +2602,8 @@ getSIMStatus()
+     char *cpinResult;
+ 
+     RLOGD("getSIMStatus(). sState: %d",sState);
+-    if (sState == RADIO_STATE_OFF || sState == RADIO_STATE_UNAVAILABLE) {
++    /* hero: the SIM is readable with the radio off (see processRequest) */
++    if (sState == RADIO_STATE_UNAVAILABLE) {
+         ret = SIM_NOT_READY;
+         goto done;
+     }
+@@ -2756,7 +2778,10 @@ static void pollSIMState (void *param __unused)
+     ATResponse *p_response;
+     int ret;
+ 
+-    if (sState != RADIO_STATE_SIM_NOT_READY) {
++    /* hero: 7.1 never sets RADIO_STATE_SIM_NOT_READY (the RIL radio states are OFF/UNAVAILABLE/ON), so the stock
++     * check made this poll (and onSIMReady: AT+CSMS, AT+CNMI for incoming SMS) dead code; the SIM is readable
++     * whenever the modem answers */
++    if (sState == RADIO_STATE_UNAVAILABLE) {
+         // no longer valid to poll
+         return;
+     }
+@@ -3059,6 +3084,9 @@ static void initializeCallback(void *param __unused)
+     if (isRadioOn() > 0) {
+         setRadioState (RADIO_STATE_ON);
+     }
++
++    /* hero: SIM set-up (onSIMReady) and a SIM status event with the radio still off */
++    pollSIMState(NULL);
+ }
+ 
+ static void waitForClose()
+@@ -3329,11 +3357,13 @@ mainLoop(void *param __unused)
+                                             SOCK_STREAM );
+             } else if (s_device_path != NULL) {
+                 fd = open (s_device_path, O_RDWR);
+-                if ( fd >= 0 && !memcmp( s_device_path, "/dev/ttyS", 9 ) ) {
+-                    /* disable echo on serial ports */
++                if ( fd >= 0 && isatty(fd) ) {
++                    /* raw mode on any tty (hero: /dev/smd0, the modem's SMD AT port; with the
++                     * default line discipline the tty echoes the modem's replies back to it) */
+                     struct termios  ios;
+                     tcgetattr( fd, &ios );
+-                    ios.c_lflag = 0;  /* disable ECHO, ICANON, etc... */
++                    cfmakeraw( &ios );
++                    ios.c_cflag |= CLOCAL | CREAD;
+                     tcsetattr( fd, TCSANOW, &ios );
+                 }
+             }

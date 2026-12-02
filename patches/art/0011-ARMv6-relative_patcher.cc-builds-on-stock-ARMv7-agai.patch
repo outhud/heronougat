@@ -1,0 +1,36 @@
+From f2e5b555d5002b2694ea05446ca56bacdc45942a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:42:59 +0000
+Subject: [PATCH 11/20] ARMv6: relative_patcher.cc builds on stock ARMv7 again
+ (no fallthrough)
+
+Fix to bed0909, found by building the stock aosp_arm lunch: on ARMv7 the `case kArm` falls
+through to `case kThumb2` past the dead ARMv6 return (-Wimplicit-fallthrough), while on ARMv6
+a FALLTHROUGH_INTENDED there is unreachable (also an error). kArm and kThumb2 now share one
+case that picks the Arm32 patcher for kArm on the variant.
+
+---
+ compiler/linker/relative_patcher.cc | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/compiler/linker/relative_patcher.cc b/compiler/linker/relative_patcher.cc
+index 8ff9ad9..4ce793d 100644
+--- a/compiler/linker/relative_patcher.cc
++++ b/compiler/linker/relative_patcher.cc
+@@ -89,12 +89,12 @@ std::unique_ptr<RelativePatcher> RelativePatcher::Create(
+ #endif
+ #ifdef ART_ENABLE_CODEGEN_arm
+     case kArm:
+-      if (!kArmUsesThumb2) {
+-        // The ARMv6 variant (ART_ARM_V6) generates ARM-state code for "arm".
++    case kThumb2:
++      // We generate Thumb2 code for "arm", except on the ARMv6 variant (ART_ARM_V6), which
++      // generates ARM-state code for "arm".
++      if (instruction_set == kArm && !kArmUsesThumb2) {
+         return std::unique_ptr<RelativePatcher>(new Arm32RelativePatcher(provider));
+       }
+-      // Fall through: we generate Thumb2 code for "arm".
+-    case kThumb2:
+       return std::unique_ptr<RelativePatcher>(new Thumb2RelativePatcher(provider));
+ #endif
+ #ifdef ART_ENABLE_CODEGEN_arm64

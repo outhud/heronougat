@@ -1,0 +1,147 @@
+#!/sbin/sh
+# HeroNougat installer (hero-art stage6/RELEASE.md). The recovery (tested: ClockworkMod 2.5.0.7 for the GSM Hero) runs
+# it as: update-binary API FD ZIP. Written for that recovery's busybox 1.16 ash: POSIX sh only, its applets only.
+#
+# What it does, in order; nothing is written before every check has passed:
+#   1. checks: a GSM Hero (not the CDMA heroc), the 2.5 MB boot partition, battery, SD card, zip contents, space
+#   2. HTC's vendor files: copied read-only from the phone's own /system (yaffs2, mounted read-only) to
+#      /sdcard/heroart/vendor-raw/, each checked against known-vendor.sha256 (ROM 2 never ships them;
+#      /system/bin/hero-vendor converts them at boot)
+#   3. heroart/system.img to the SD card (checked), 4. heroart/userdata.img only if absent or WIPE is set
+#   5. a one-time backup of the current boot partition, 6. boot.img written to the boot partition and read back
+# The phone's own system, data and cache partitions are never written; the boot partition is the only NAND write.
+# Files the user may create in /sdcard/heroart/: WIPE (fresh data image), ALLOW-MISSING (install even if some
+# vendor files are missing or unknown: those features stay off).
+# Host tests (stage6/tests/installer/run.sh) override the paths and tools with HV_* variables.
+API=$1; FD=$2; ZIP=$3
+P=${HV_PROC:-/proc}; SD=${HV_SDCARD:-/sdcard}; SYS=${HV_SYSTEM:-/system}; TMP=${HV_TMP:-/tmp/heroart}
+BATT=${HV_BATT:-/sys/class/power_supply/battery/capacity}; MTDSYS=${HV_MTDSYS:-/dev/block/mtdblock3}
+FLASH=${HV_FLASH:-flash_image}; DUMP=${HV_DUMP:-dump_image}; DF=${HV_DF:-df}; SYNC=${HV_SYNC:-sync}
+DIR=$SD/heroart; NEW=$SD/.heroart-new; RAW=$DIR/vendor-raw
+
+out() { eval "echo \"\$*\" >&$FD"; }	# the recovery's pipe (a dup: reopening /proc/self/fd/N would truncate a file)
+# Screen lines stay within ~34 columns (CWM 2.5's font on 320 px; owner 2026-12-02); details go to stdout, which the
+# recovery writes to its log only (printing screen text there too doubled every line, s16-t2).
+say() { out "ui_print $*"; out "ui_print"; }
+log() { echo "heronougat: $*"; }
+section() { out "progress $1 $2"; }	# CWM: the next $1 of the bar fills over $2 s (a moving bar on long steps)
+die() { for l in "$@"; do say "$l"; done; say "Phone partitions not changed."; log "aborted: $*"; cleanup; exit 1; }
+row() { printf ' %-16s %s' "$1" "$2"; }	# " Fw1251r1c.bin    copied (phone)"
+cleanup() { [ -n "$MOUNTED_SYS" ] && umount "$SYS" 2>/dev/null; MOUNTED_SYS=; rm -rf "$NEW" "$TMP"; }
+zsize() { unzip -l "$ZIP" "$1" 2>/dev/null | awk -v f="$1" '$4 == f { print $1; exit }'; }	# bytes, or empty
+zhash() { awk -v f="$1" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS"; }
+fhash() { sha256sum "$1" 2>/dev/null | awk '{ print $1 }'; }
+known() { grep -q "^$2  $1\$" "$TMP/known-vendor.sha256"; }	# known NAME HASH
+kb() { awk -v b="$1" 'BEGIN { printf "%d", (b + 1023) / 1024 }'; }
+fsize() { ls -l "$1" | awk '{ print $5 }'; }	# bytes; not wc -c: busybox 1.16 counts byte by byte (20+ min for system.img, s16-t1)
+
+[ -n "$FD" ] && [ -n "$ZIP" ] || { echo "usage: update-binary API FD ZIP"; exit 1; }
+MOUNTED_SYS=
+section 0.05 0
+rm -rf "$TMP" "$NEW"; mkdir -p "$TMP" "$NEW" || die "ERROR: cannot create $TMP"	# busybox 1.16 unzip -d needs the directory (s16-t1)
+unzip -o -q "$ZIP" SHA256SUMS known-vendor.sha256 VERSION -d "$TMP" 2>/dev/null
+[ -s "$TMP/SHA256SUMS" ] && [ -s "$TMP/known-vendor.sha256" ] || die "ERROR: the zip is incomplete." "Download it again."
+say "$(head -n 1 "$TMP/VERSION" 2>/dev/null)"
+log "zip $ZIP; $(tr '\n' ' ' < "$TMP/VERSION")"
+
+# ---- 1. checks ----
+HW=$(awk -F': *' '/^Hardware/ { print $2; exit }' "$P/cpuinfo")
+[ "$HW" = hero ] || die "ERROR: not a GSM HTC Hero" "(Hardware: ${HW:-?}). The CDMA" "Hero (heroc) is not supported."
+BOOTHEX=$(awk '$4 == "\"boot\"" { print $2 }' "$P/mtd")
+[ "$BOOTHEX" = 00280000 ] || die "ERROR: unexpected boot partition" "(${BOOTHEX:-none}, want 00280000)."
+BOOTMAX=2621440
+if [ -r "$BATT" ]; then B=$(cat "$BATT"); [ "$B" -ge 30 ] 2>/dev/null || die "ERROR: battery at ${B} %." "Charge it to 30 % or more."
+else say "(battery level unknown:"; say " make sure it is charged)"; fi
+grep -q " $SD " "$P/mounts" || die "ERROR: the SD card is not mounted."
+SYS_B=$(zsize heroart/system.img); DATA_B=$(zsize heroart/userdata.img); BOOT_B=$(zsize boot.img)
+[ -n "$SYS_B" ] && [ -n "$DATA_B" ] && [ -n "$BOOT_B" ] || die "ERROR: the zip is incomplete." "Download it again."
+[ "$BOOT_B" -le "$BOOTMAX" ] || die "ERROR: boot.img is too big" "($BOOT_B > $BOOTMAX bytes)."
+TEST=; [ -n "$(zsize heroart/TEST_NO_BOOT_WRITE)" ] && TEST=1 && say "TEST build: boot not written"
+WIPE=; [ -e "$DIR/WIPE" ] && WIPE=1
+NEED_KB=$(( $(kb "$SYS_B") + 16384 )); [ -e "$DIR/userdata.img" ] && [ -z "$WIPE" ] || NEED_KB=$(( NEED_KB + $(kb "$DATA_B") ))
+FREE_KB=$($DF -k "$SD" | awk 'NR > 1 && NF >= 4 { v = $(NF - 2) } END { print v + 0 }')
+OLD_KB=0; [ -e "$DIR/system.img" ] && OLD_KB=$(kb "$(fsize "$DIR/system.img")")
+[ -n "$WIPE" ] && [ -e "$DIR/userdata.img" ] && OLD_KB=$(( OLD_KB + $(kb "$(fsize "$DIR/userdata.img")") ))
+[ $(( FREE_KB + OLD_KB )) -ge "$NEED_KB" ] || die "ERROR: not enough space on the" "SD card: $(( NEED_KB / 1024 )) MB needed," "$(( (FREE_KB + OLD_KB) / 1024 )) MB free."
+say "Checking the phone ........ ok"
+log "battery ${B:-?} %, SD free ${FREE_KB} KB, need ${NEED_KB} KB; system $SYS_B B, data $DATA_B B, boot $BOOT_B B"
+
+# ---- 2. vendor files (read-only from the phone's /system) ----
+section 0.02 5
+mkdir -p "$RAW" || die "ERROR: cannot create $RAW"
+if ! grep -q " $SYS " "$P/mounts"; then
+  mount -t yaffs2 -o ro "$MTDSYS" "$SYS" 2>/dev/null && MOUNTED_SYS=1 || { say "(phone /system not readable:"; say " using the SD card copies)"; }
+fi
+say "Vendor files -> heroart/vendor-raw"
+MISSING=
+for e in Fw1251r1c.bin:etc/wifi/Fw1251r1c.bin:Wi-Fi AudioPara4.csv:etc/AudioPara4.csv:mic \
+         liboemcamera.so:lib/liboemcamera.so:camera libGLES_qcom.so:lib/egl/libGLES_qcom.so:GPU; do
+  n=${e%%:*}; r=${e#*:}; f=${r#*:}; r=${r%%:*}
+  have=$(fhash "$RAW/$n")
+  if [ -n "$have" ] && known "$n" "$have"; then say "$(row "$n" "kept (SD card)")"; log "$n kept from $RAW ($have)"; continue; fi
+  h=$(fhash "$SYS/$r")
+  if [ -n "$h" ] && known "$n" "$h"; then
+    cp "$SYS/$r" "$RAW/$n.tmp" && [ "$(fhash "$RAW/$n.tmp")" = "$h" ] && mv "$RAW/$n.tmp" "$RAW/$n" || die "ERROR: copying $n failed."
+    say "$(row "$n" "copied (phone)")"; log "$n copied from /system/$r ($h)"
+  elif [ -n "$h" ]; then say "$(row "$n" "unknown ($f)")"; log "$n on the phone is unknown ($h)"; MISSING="$MISSING $n"
+  else say "$(row "$n" "missing ($f)")"; log "$n not on the phone (/system/$r)"; MISSING="$MISSING $n"; fi
+done
+[ -n "$MOUNTED_SYS" ] && umount "$SYS"; MOUNTED_SYS=
+if [ -n "$MISSING" ] && [ ! -e "$DIR/ALLOW-MISSING" ]; then
+  log "missing vendor files:$MISSING"
+  die "ERROR: vendor files missing." "Copy the stock files into" "heroart/vendor-raw, or create" "heroart/ALLOW-MISSING to install" "without those features."
+fi
+
+# ---- 3. system image ----
+# Speed (s16-bench, 100 MB in CWM 2.5.0.7): `unzip -p > file` 46 s, `unzip -d` ~3.5x slower, a SHA-256 re-read 36 s.
+# busybox 1.16's unzip checks each file's CRC32 and fails on a mismatch (a corrupted zip: "crc error", exit 1), so the
+# images are not hashed again; boot.img keeps its SHA-256 (the write is verified against it).
+say "Copying system (~5 min)..."
+section 0.75 $(( SYS_B / 2200000 + 10 ))
+[ $(( FREE_KB )) -lt "$NEED_KB" ] && rm -f "$DIR/system.img"	# not enough room for old + new
+unzip -p "$ZIP" heroart/system.img > "$NEW/system.img" || die "ERROR: the system image is" "damaged (zip CRC)." "Download the zip again."
+mv "$NEW/system.img" "$DIR/system.img" || die "ERROR: moving system.img failed."
+say "System image .............. ok"
+
+# ---- 4. data image ----
+if [ -e "$DIR/userdata.img" ] && [ -z "$WIPE" ]; then section 0.1 0; say "Keeping your data"; log "userdata.img kept (create $DIR/WIPE for a fresh one)"
+else
+  say "New data image (~2 min)..."; section 0.1 $(( DATA_B / 9000000 + 10 ))
+  unzip -p "$ZIP" heroart/userdata.img > "$NEW/userdata.img" || die "ERROR: the data image is" "damaged (zip CRC)."
+  mv "$NEW/userdata.img" "$DIR/userdata.img" || die "ERROR: moving userdata.img failed."; rm -f "$DIR/WIPE"
+  say "Data image ................ ok"
+fi
+
+# ---- 5. backup of the current boot partition (once: the boot from before HeroNougat) ----
+section 0.08 15
+mkdir -p "$DIR/backup"
+if [ ! -s "$DIR/backup/boot-before-heroart.img" ]; then
+  $DUMP boot "$DIR/backup/boot-before-heroart.img" >/dev/null 2>&1 && [ -s "$DIR/backup/boot-before-heroart.img" ] || die "ERROR: backing up the boot" "partition failed."
+  say "Old boot -> heroart/backup"; log "boot partition saved: $DIR/backup/boot-before-heroart.img"
+fi
+
+# ---- 6. the boot partition ----
+unzip -o -q "$ZIP" boot.img -d "$TMP" || die "ERROR: extracting boot.img failed."
+[ "$(fhash "$TMP/boot.img")" = "$(zhash boot.img)" ] || die "ERROR: boot.img is damaged" "(checksum)."
+if [ -n "$TEST" ]; then say "TEST build: boot NOT written"
+else
+  ok=; for try in 1 2; do
+    $FLASH boot "$TMP/boot.img" >/dev/null 2>&1 && $DUMP boot "$TMP/check.img" >/dev/null 2>&1 &&
+      [ "$(dd if="$TMP/check.img" bs=2048 count=$(( BOOT_B / 2048 )) 2>/dev/null | sha256sum | awk '{ print $1 }')" = "$(zhash boot.img)" ] && { ok=1; break; }
+    log "boot write/verify attempt $try failed"
+  done
+  if [ -z "$ok" ]; then
+    $FLASH boot "$DIR/backup/boot-before-heroart.img" >/dev/null 2>&1
+    say "ERROR: writing the boot"; say "partition failed; the old boot"; say "was written back."; log "boot write failed, old boot written back"; cleanup; exit 1
+  fi
+  say "Boot partition ............ ok"
+fi
+# the phone's own random seed (hero-mount credits and renews it at every boot; release boot images carry none)
+[ -s "$DIR/random-seed" ] || dd if=/dev/urandom of="$DIR/random-seed" bs=512 count=1 2>/dev/null
+echo "$(head -n 1 "$TMP/VERSION" 2>/dev/null) installed $(date)" > "$DIR/INSTALLED"
+$SYNC; cleanup; out "set_progress 1"
+say "Done. Press Back, then choose"	# CWM 2.5.0.7 offers the reboot on its first menu only (owner, s16-u1)
+say "reboot system now."
+say "First start: 3 min (with a fresh"
+say "data image: about 8 min)."
+exit 0

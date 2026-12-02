@@ -1,0 +1,32 @@
+From b2dab7d78012c2d0c7f90d203da295209c55dab7 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 17:19:23 +0000
+Subject: [PATCH 1/8] vulkan: let the ARMv6 soft-float platform build use the
+ default calling convention
+
+HTC Hero ROM 2 (aosp_armv6/hero_headless): libvulkan and SurfaceFlinger's
+vkjson dump include vk_platform.h, which #errors on armeabi. ARMv6 with
+soft float (__ARM_ARCH == 6 && __SOFTFP__) now takes the default-convention
+branch; there is no Vulkan driver on the phone. ARMv7 is unchanged.
+
+---
+ vulkan/include/vulkan/vk_platform.h | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/vulkan/include/vulkan/vk_platform.h b/vulkan/include/vulkan/vk_platform.h
+index 5d0fc76..fed4a6e 100644
+--- a/vulkan/include/vulkan/vk_platform.h
++++ b/vulkan/include/vulkan/vk_platform.h
+@@ -51,8 +51,11 @@ extern "C"
+     #define VKAPI_ATTR
+     #define VKAPI_CALL __stdcall
+     #define VKAPI_PTR  VKAPI_CALL
+-#elif defined(__ANDROID__) && defined(__ARM_EABI__) && !defined(__ARM_ARCH_7A__)
++#elif defined(__ANDROID__) && defined(__ARM_EABI__) && !defined(__ARM_ARCH_7A__) && \
++      !(defined(__ARM_ARCH) && __ARM_ARCH == 6 && defined(__SOFTFP__))
+     // Android does not support Vulkan in native code using the "armeabi" ABI.
++    // (The HTC Hero ARMv6 soft-float platform build falls through to the default convention below:
++    // the loader and SurfaceFlinger's vkjson dump must compile; the phone has no Vulkan driver.)
+     #error "Vulkan requires the 'armeabi-v7a' or 'armeabi-v7a-hard' ABI on 32-bit ARM CPUs"
+ #elif defined(__ANDROID__) && defined(__ARM_ARCH_7A__)
+     // On Android/ARMv7a, Vulkan functions use the armeabi-v7a-hard calling

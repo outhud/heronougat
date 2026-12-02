@@ -1,0 +1,33 @@
+From 0d7e4bf9eeeaf95e98759fcea0b6c34c8810f99c Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:37:40 +0000
+Subject: [PATCH] wpa_supplicant: no wildcard SSID when a manual scan already
+ fills max_scan_ssids
+
+A manual scan with scan_id= on a driver that takes one SSID (TI wl1251) got the hidden network's SSID
+plus the wildcard: two SSIDs, and cfg80211 rejected every framework scan with -EINVAL.
+---
+ wpa_supplicant/scan.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/wpa_supplicant/scan.c b/wpa_supplicant/scan.c
+index 7f42607..9570381 100644
+--- a/wpa_supplicant/scan.c
++++ b/wpa_supplicant/scan.c
+@@ -926,6 +926,16 @@ static void wpa_supplicant_scan(void *eloop_ctx, void *timeout_ctx)
+ 	} else if (wpa_s->conf->passive_scan) {
+ 		wpa_dbg(wpa_s, MSG_DEBUG,
+ 			"Use passive scan based on configuration");
++	} else if (params.num_ssids >= max_ssids) {
++		/*
++		 * A manual request (scan_id=) already filled the driver's SSID
++		 * slots with hidden networks: adding the wildcard would exceed
++		 * max_scan_ssids and the driver rejects the scan (-EINVAL; the
++		 * HTC Hero's wl1251 takes 1 SSID). Beacons of other networks
++		 * are still received during the directed scan.
++		 */
++		wpa_dbg(wpa_s, MSG_DEBUG, "No room for the wildcard SSID "
++			"(max_scan_ssids %u)", (unsigned int) max_ssids);
+ 	} else {
+ 		wpa_s->prev_scan_ssid = WILDCARD_SSID_SCAN;
+ 		params.num_ssids++;

@@ -1,0 +1,51 @@
+From b6c332dd026d091cf9d0b5a2701c35202f57562a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:07:05 +0000
+Subject: [PATCH 19/23] hero_headless: stage 12 sound (D92)
+
+audio.primary.hero (MSM7K ADSP card through tinyalsa), tinyplay/tinycap/tinymix/tinypcminfo, HeroSoundTest,
+AudioPackage13 (ringtones, notifications, alarms, UI sounds), the OMX.google soft audio codecs and the Google
+codec lists (media_codecs_google_audio.xml, media_codecs_google_telephony.xml).
+---
+ target/product/hero_headless.mk | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index 9bcfc94..b20c0e5 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -136,3 +136,34 @@ PRODUCT_PACKAGES += \
+     CarrierConfig \
+     Dialer \
+     MmsService
++
++# Stage 12 (2026-11-30, D92): sound. audio.primary.hero (hero-art stage6/hal/audio-hero: tinyalsa on the MSM7K ADSP
++# card of the 7.3 kernel, htc-hero A1/A2, M12's routing policy) replaces the stub; tinyalsa tools for tests; the
++# Nougat sound set (AudioPackage13: ringtones, notifications, alarms, UI effects; defaults in the ramdisk's
++# default.prop). audio_policy.conf and the acoustic table come from hero-art stage6 (system-overlay, make-images.sh).
++PRODUCT_PACKAGES += \
++    audio.primary.hero \
++    tinyplay \
++    tinycap \
++    tinymix \
++    tinypcminfo \
++    HeroSoundTest
++$(call inherit-product-if-exists, frameworks/base/data/sounds/AudioPackage13.mk)
++# Google's software audio codecs (core_minimal has none: s12-a2 could not decode a ringtone) and their lists
++# (media_codecs.xml itself comes from hero-art stage6/system-overlay).
++PRODUCT_PACKAGES += \
++    libstagefright_soft_aacdec \
++    libstagefright_soft_aacenc \
++    libstagefright_soft_amrdec \
++    libstagefright_soft_amrnbenc \
++    libstagefright_soft_amrwbenc \
++    libstagefright_soft_flacenc \
++    libstagefright_soft_g711dec \
++    libstagefright_soft_gsmdec \
++    libstagefright_soft_mp3dec \
++    libstagefright_soft_opusdec \
++    libstagefright_soft_rawdec \
++    libstagefright_soft_vorbisdec
++PRODUCT_COPY_FILES += \
++    frameworks/av/media/libstagefright/data/media_codecs_google_audio.xml:system/etc/media_codecs_google_audio.xml \
++    frameworks/av/media/libstagefright/data/media_codecs_google_telephony.xml:system/etc/media_codecs_google_telephony.xml

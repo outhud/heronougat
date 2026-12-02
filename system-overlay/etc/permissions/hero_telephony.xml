@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 11 (D91): the HTC Hero is a GSM/UMTS phone (Qualcomm MSM7200A modem, AT port over SMD, AOSP
+     reference-ril). Without these features the framework and apps treat the phone as a tablet with no SIM. -->
+<permissions>
+    <feature name="android.hardware.telephony" />
+    <feature name="android.hardware.telephony.gsm" />
+</permissions>

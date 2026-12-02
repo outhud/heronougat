@@ -1,0 +1,54 @@
+From 1890baf84b2f14789be67134ccf76328993e5b9e Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 02:02:39 +0000
+Subject: [PATCH 16/20] ARMv6: oat version 688 for the variant;
+ OatHeaderSizeCheck counts its entrypoints
+
+The variant's oat files have a different managed ABI (soft float, aligned pairs) and 12 more
+quick entrypoints (the soft-float helpers, 4d33711), so they must not be accepted by a stock
+runtime or the other way round: kOatVersion is "688" on ART_ARM_V6 ("088" otherwise, as
+OatHeaderSizeCheck's comment asks when QuickEntryPoints grows). The test expects
+(132 + 12) pointers on the variant; it was the only ARMv6-only failure in the 1257-case
+target gtest run.
+
+---
+ compiler/oat_test.cc | 5 +++++
+ runtime/oat.h        | 7 +++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/compiler/oat_test.cc b/compiler/oat_test.cc
+index 6d1f944..5dd0802 100644
+--- a/compiler/oat_test.cc
++++ b/compiler/oat_test.cc
+@@ -444,7 +444,12 @@ TEST_F(OatTest, OatHeaderSizeCheck) {
+   EXPECT_EQ(72U, sizeof(OatHeader));
+   EXPECT_EQ(4U, sizeof(OatMethodOffsets));
+   EXPECT_EQ(20U, sizeof(OatQuickMethodHeader));
++#if defined(ART_ARM_V6)
++  // 12 soft-float helpers (quick_entrypoints_list.h); kOatVersion is "688" on this variant.
++  EXPECT_EQ((132 + 12) * GetInstructionSetPointerSize(kRuntimeISA), sizeof(QuickEntryPoints));
++#else
+   EXPECT_EQ(132 * GetInstructionSetPointerSize(kRuntimeISA), sizeof(QuickEntryPoints));
++#endif
+ }
+ 
+ TEST_F(OatTest, OatHeaderIsValid) {
+diff --git a/runtime/oat.h b/runtime/oat.h
+index 31e4e07..d9784aa 100644
+--- a/runtime/oat.h
++++ b/runtime/oat.h
+@@ -32,7 +32,14 @@ class InstructionSetFeatures;
+ class PACKED(4) OatHeader {
+  public:
+   static constexpr uint8_t kOatMagic[] = { 'o', 'a', 't', '\n' };
++#if defined(ART_ARM_V6)
++  // The ARMv6 soft-float variant: its own managed ABI (soft float, aligned pairs) and 12 more
++  // quick entrypoints (soft-float helpers), so its oat files are not interchangeable with
++  // stock 088 ones in either direction.
++  static constexpr uint8_t kOatVersion[] = { '6', '8', '8', '\0' };
++#else
+   static constexpr uint8_t kOatVersion[] = { '0', '8', '8', '\0' };
++#endif
+ 
+   static constexpr const char* kImageLocationKey = "image-location";
+   static constexpr const char* kDex2OatCmdLineKey = "dex2oat-cmdline";

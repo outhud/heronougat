@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 7 (D84): the software features this image really has. The product (core_minimal) ships no
+     handheld_core_hardware.xml, so no feature was declared: SystemServer then skips AppWidgetService
+     (FEATURE_APP_WIDGETS), and Launcher3 crashed at start (LauncherAppWidgetHost.startListening, null
+     IAppWidgetService, s7-a2). Hardware features are left out on purpose: declare only what exists. -->
+<permissions>
+    <feature name="android.software.app_widgets" />
+    <feature name="android.software.home_screen" />
+    <feature name="android.software.input_methods" />
+</permissions>

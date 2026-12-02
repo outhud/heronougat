@@ -1,0 +1,41 @@
+From 256451190925e9b24f46cb4b32520de8c486c896 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 19:26:25 +0000
+Subject: [PATCH 1/6] AlarmManagerService: fall back to plain clocks when the
+ kernel has no *_ALARM clocks
+
+HTC Hero ROM 2 (7.x LTS kernel): the RTC is the modem's RPC clock and
+cannot raise alarms, so timerfd_create(CLOCK_{REALTIME,BOOTTIME}_ALARM)
+fails, init returns 0 and the service uses its handler path, which
+dereferences the null PendingIntent of listener alarms
+(AlarmManagerService.java:2625, system_server crash). Use CLOCK_REALTIME /
+CLOCK_BOOTTIME then: alarms fire, without wakeup from suspend. Devices
+with alarm clocks are unaffected.
+
+---
+ .../jni/com_android_server_AlarmManagerService.cpp   | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/services/core/jni/com_android_server_AlarmManagerService.cpp b/services/core/jni/com_android_server_AlarmManagerService.cpp
+index 246ab0d2..a335d2bd 100644
+--- a/services/core/jni/com_android_server_AlarmManagerService.cpp
++++ b/services/core/jni/com_android_server_AlarmManagerService.cpp
+@@ -369,6 +369,18 @@ static jlong init_timerfd()
+ 
+     for (size_t i = 0; i < N_ANDROID_TIMERFDS; i++) {
+         fds[i] = timerfd_create(android_alarm_to_clockid[i], 0);
++        if (fds[i] < 0 && (android_alarm_to_clockid[i] == CLOCK_REALTIME_ALARM ||
++                           android_alarm_to_clockid[i] == CLOCK_BOOTTIME_ALARM)) {
++            // Kernels whose RTC cannot raise alarms (HTC Hero ROM 2 on the 7.x LTS kernel: the
++            // modem's RPC clock, no wakealarm) have no *_ALARM clocks. Use the plain clock instead:
++            // alarms still fire, they just cannot wake the device from suspend. Without this the
++            // service falls back to its handler path, which cannot run listener alarms (NPE).
++            clockid_t plain = android_alarm_to_clockid[i] == CLOCK_REALTIME_ALARM ?
++                    CLOCK_REALTIME : CLOCK_BOOTTIME;
++            ALOGW("timerfd_create(%u) failed: %s; using clock %u (no wakeup from suspend)",
++                    android_alarm_to_clockid[i], strerror(errno), plain);
++            fds[i] = timerfd_create(plain, 0);
++        }
+         if (fds[i] < 0) {
+             ALOGV("timerfd_create(%u) failed: %s",  android_alarm_to_clockid[i],
+                     strerror(errno));

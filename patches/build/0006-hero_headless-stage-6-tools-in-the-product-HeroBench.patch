@@ -1,0 +1,29 @@
+From 052496ff2828e815b9b0fbd28b20ec8bc1badd3a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 11:26:12 +0000
+Subject: [PATCH 06/23] hero_headless: stage 6 tools in the product (HeroBench,
+ gltri, binderstress, loopdio)
+
+HeroBench could not be installed on the phone (adb install streamed did not finish; pm install:
+INSTALL_FAILED_INTERNAL_ERROR, hero-art s6-b5/b6), so it ships in /system/app like HeroHome.
+
+---
+ target/product/hero_headless.mk | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index ec488da..0ac7d8d 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -39,5 +39,11 @@ $(call inherit-product-if-exists, external/roboto-fonts/fonts.mk)
+ PRODUCT_PACKAGES += \
+     HeroHome \
+     Calculator
++# Stage 6 tools: HeroBench (software drawing baseline), gltri (GLES 1.x pbuffer test), binderstress, loopdio
++PRODUCT_PACKAGES += \
++    HeroBench \
++    gltri \
++    binderstress \
++    loopdio
+ PRODUCT_PROPERTY_OVERRIDES += \
+     ro.hero.nohwui=1

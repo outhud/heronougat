@@ -1,0 +1,81 @@
+From ad609458323adad9caf9e3dfc673086d0d65f8c6 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 02:02:39 +0000
+Subject: [PATCH 14/20] ARMv6: addressing mode 3 with a register offset
+ (ldrh/strh/ldrsb/ldrsh/ldrd/strd)
+
+Fix to 9231608, found by the StringCharAt intrinsic (boot failed with an
+ExceptionInInitializerError in ClassLoader.getSystemClassLoader). ARM addressing mode 3 has
+[rn, +/-rm] but no shifted rm, and Address::encoding3() packs a register offset into the
+split immediate field with the immediate-form bits, so ldrh out, [base, idx, lsl #1] became a
+different instruction (Thumb-2 has the scaled form; the Arm32 assembler never emitted mode 3
+with a register before). ARMv6 mode now emits the register form for an unshifted rm and goes
+through IP for a shifted one. assembler_arm32_test Armv6Sequences checks both against GNU as.
+
+---
+ compiler/utils/arm/assembler_arm32.cc      | 22 ++++++++++++++++++++++
+ compiler/utils/arm/assembler_arm32_test.cc | 11 ++++++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/compiler/utils/arm/assembler_arm32.cc b/compiler/utils/arm/assembler_arm32.cc
+index 6833c32..a0cfff2 100644
+--- a/compiler/utils/arm/assembler_arm32.cc
++++ b/compiler/utils/arm/assembler_arm32.cc
+@@ -739,6 +739,28 @@ void Arm32Assembler::EmitMemOpAddressMode3(Condition cond,
+   CHECK_NE(rd, kNoRegister);
+   CHECK_NE(cond, kNoCondition);
+   const Address& addr = static_cast<const Address&>(ad);
++  if (armv6_ && !addr.IsImmediate()) {
++    // Addressing mode 3 (ldrh/strh/ldrsb/ldrsh/ldrd/strd) takes [rn, +/-rm] but no shifted rm
++    // (Thumb-2 does): encoding3() would garble a register offset. Unshifted: the register
++    // form (I = 0, B22 clear, rm in bits 3-0). Shifted: the address goes through IP.
++    if (addr.GetShiftCount() == 0 && addr.GetShift() == LSL) {
++      int32_t encoding = (static_cast<int32_t>(cond) << kConditionShift) |
++                         static_cast<int32_t>(addr.GetMode()) |
++                         mode |
++                         (static_cast<int32_t>(addr.GetRegister()) << kRnShift) |
++                         (static_cast<int32_t>(rd) << kRdShift) |
++                         static_cast<int32_t>(addr.GetRegisterOffset());
++      Emit(encoding);
++    } else {
++      CHECK_EQ(addr.GetMode(), Address::Offset);
++      CHECK_NE(addr.GetRegister(), IP);
++      CHECK_NE(addr.GetRegisterOffset(), IP);
++      add(IP, addr.GetRegister(),
++          ShifterOperand(addr.GetRegisterOffset(), addr.GetShift(), addr.GetShiftCount()), cond);
++      EmitMemOpAddressMode3(cond, mode, rd, Address(IP, 0));
++    }
++    return;
++  }
+   int32_t encoding = (static_cast<int32_t>(cond) << kConditionShift) |
+                      B22  |
+                      mode |
+diff --git a/compiler/utils/arm/assembler_arm32_test.cc b/compiler/utils/arm/assembler_arm32_test.cc
+index f7b103d..2cfe5dd 100644
+--- a/compiler/utils/arm/assembler_arm32_test.cc
++++ b/compiler/utils/arm/assembler_arm32_test.cc
+@@ -1031,6 +1031,10 @@ TEST_F(AssemblerArm32Test, Armv6Sequences) {
+     a->Ror(arm::R0, arm::R1, arm::R2);
+     a->Rrx(arm::R3, arm::R4);
+     a->orr(arm::R5, arm::R6, arm::ShifterOperand(0xc000003f));  // ARM-only rotation.
++    a->ldrh(arm::R0, arm::Address(arm::R1, arm::R2, arm::LSL, 1));  // Mode 3: no scaled rm.
++    a->ldrh(arm::R0, arm::Address(arm::R1, arm::R2, arm::LSL, 0));
++    a->strh(arm::R3, arm::Address(arm::R4, arm::R5, arm::LSL, 0));
++    a->ldrsb(arm::R3, arm::Address(arm::R4, arm::R5, arm::LSL, 0));
+     const char* expected =
+         "mov r0, r0\n"
+         "mov ip, #0\n"
+@@ -1060,7 +1064,12 @@ TEST_F(AssemblerArm32Test, Armv6Sequences) {
+         "and r0, r1, ip\n"
+         "mov r0, r1, ror r2\n"
+         "mov r3, r4, rrx\n"
+-        "orr r5, r6, #0xc000003f\n";
++        "orr r5, r6, #0xc000003f\n"
++        "add ip, r1, r2, lsl #1\n"
++        "ldrh r0, [ip]\n"
++        "ldrh r0, [r1, r2]\n"
++        "strh r3, [r4, r5]\n"
++        "ldrsb r3, [r4, r5]\n";
+     DriverStr(expected, "armv6_sequences");
+   }
+ }

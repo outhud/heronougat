@@ -1,0 +1,231 @@
+From e6e81f5af3bb802eb20d04ef427bf22cf57dd21b Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 16:26:48 +0000
+Subject: [PATCH 1/4] libcutils: back the ashmem API with memfd when the kernel
+ has no ashmem (ARMv6 variant)
+
+HTC Hero ROM 2 (aosp_armv6): the Hero's 7.x LTS kernel has no ashmem
+(mainline removed the staging driver in 5.18). When /dev/ashmem does not
+exist, ashmem_* use memfd_create(2), as Android 10's libcutils does:
+create = memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING) + ftruncate;
+set_prot without PROT_WRITE = F_SEAL_FUTURE_WRITE; pin/unpin = no-ops
+(never purged); get_size = fstat. A kernel with /dev/ashmem (3.4) keeps the
+driver; the choice is made once per process.
+
+Only built with -DLIBCUTILS_ASHMEM_MEMFD for TARGET_ARCH-VARIANT arm-armv6;
+stock builds are unchanged.
+
+Tested: hero-art rom2/ashmem/ashmem_test 17/17 under QEMU (memfd) and on
+the Hero with the 7.3.5 kernel; ART on it (no memfd shim): Hello, boot
+image, run-tests 280/7/2 unchanged under QEMU, stage 4 A-E PASS on 7.3.5.
+
+---
+ libcutils/Android.mk   |   5 ++
+ libcutils/ashmem-dev.c | 140 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 140 insertions(+), 5 deletions(-)
+
+diff --git a/libcutils/Android.mk b/libcutils/Android.mk
+index 0c6e5a1..43bb722 100644
+--- a/libcutils/Android.mk
++++ b/libcutils/Android.mk
+@@ -119,6 +119,11 @@ LOCAL_SRC_FILES_x86_64 += \
+ 
+ LOCAL_C_INCLUDES := $(libcutils_c_includes)
+ LOCAL_STATIC_LIBRARIES := liblog
++# HTC Hero ARMv6 variant: back the ashmem API with memfd when the kernel has no /dev/ashmem
++# (mainline removed ashmem in 5.18; the Hero's 7.x LTS kernel). See ashmem-dev.c.
++ifeq ($(TARGET_ARCH)-$(TARGET_ARCH_VARIANT),arm-armv6)
++LOCAL_CFLAGS += -DLIBCUTILS_ASHMEM_MEMFD
++endif
+ ifneq ($(ENABLE_CPUSETS),)
+ LOCAL_CFLAGS += -DUSE_CPUSETS
+ endif
+diff --git a/libcutils/ashmem-dev.c b/libcutils/ashmem-dev.c
+index 4a07d66..f2c16d8 100644
+--- a/libcutils/ashmem-dev.c
++++ b/libcutils/ashmem-dev.c
+@@ -45,6 +45,99 @@ static dev_t __ashmem_rdev;
+  */
+ static pthread_mutex_t __ashmem_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++/*
++ * ARMv6 variant (HTC Hero ROM 2): kernels without ashmem. Mainline Linux removed the staging ashmem
++ * driver in 5.18, and the Hero's 7.x LTS kernel has none. When /dev/ashmem does not exist, the
++ * ashmem API is backed by memfd_create(2), as Android 10's libcutils does:
++ *  - create:   memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING) + ftruncate(size)
++ *  - set_prot: without PROT_WRITE, seal future writes (F_SEAL_FUTURE_WRITE, Linux 5.1)
++ *  - pin/unpin: no-ops (memfd memory is never purged): ASHMEM_NOT_PURGED / 0
++ *  - get_size: fstat().st_size
++ * A kernel that has /dev/ashmem (3.4) keeps the ashmem driver; the choice is made once per process.
++ */
++#include <sys/mman.h>
++#include <sys/syscall.h>
++
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++#endif
++#ifndef MFD_ALLOW_SEALING
++#define MFD_ALLOW_SEALING 0x0002U
++#endif
++#ifndef F_GET_SEALS
++#define F_GET_SEALS (F_LINUX_SPECIFIC_BASE + 10)
++#endif
++#ifndef F_SEAL_FUTURE_WRITE
++#define F_SEAL_FUTURE_WRITE 0x0010
++#endif
++
++/* 0: not decided yet, 1: memfd, -1: the ashmem driver */
++static int __ashmem_use_memfd_state;
++
++static int __ashmem_use_memfd(void)
++{
++    if (__ashmem_use_memfd_state == 0) {
++        __ashmem_use_memfd_state =
++            (access(ASHMEM_DEVICE, F_OK) != 0 && errno == ENOENT) ? 1 : -1;
++    }
++    return __ashmem_use_memfd_state > 0;
++}
++
++/* A memfd made by memfd_ashmem_create_region: a regular file that answers F_GET_SEALS. */
++static int __memfd_check(int fd)
++{
++    struct stat st;
++
++    if (TEMP_FAILURE_RETRY(fstat(fd, &st)) < 0) {
++        return -1;
++    }
++    if (!S_ISREG(st.st_mode) || TEMP_FAILURE_RETRY(fcntl(fd, F_GET_SEALS)) < 0) {
++        errno = ENOTTY;
++        return -1;
++    }
++    return 0;
++}
++
++static int __memfd_create_region(const char *name, size_t size)
++{
++    int save_errno;
++    int fd = (int)syscall(__NR_memfd_create, name ? name : "none",
++                          MFD_CLOEXEC | MFD_ALLOW_SEALING);
++    if (fd < 0) {
++        return fd;
++    }
++    if (TEMP_FAILURE_RETRY(ftruncate(fd, (off_t)size)) < 0) {
++        save_errno = errno;
++        close(fd);
++        errno = save_errno;
++        return -1;
++    }
++    return fd;
++}
++
++static int __memfd_set_prot_region(int fd, int prot)
++{
++    if (__memfd_check(fd) < 0) {
++        return -1;
++    }
++    if ((prot & PROT_WRITE) == 0) {
++        return TEMP_FAILURE_RETRY(fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE));
++    }
++    return 0;
++}
++
++static int __memfd_get_size_region(int fd)
++{
++    struct stat st;
++
++    if (__memfd_check(fd) < 0 || TEMP_FAILURE_RETRY(fstat(fd, &st)) < 0) {
++        return -1;
++    }
++    return (int)st.st_size;
++}
++#endif  /* LIBCUTILS_ASHMEM_MEMFD */
++
+ /* logistics of getting file descriptor for ashmem */
+ static int __ashmem_open_locked()
+ {
+@@ -143,8 +236,15 @@ static int __ashmem_is_ashmem(int fd)
+ int ashmem_create_region(const char *name, size_t size)
+ {
+     int ret, save_errno;
++    int fd;
++
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++    if (__ashmem_use_memfd()) {
++        return __memfd_create_region(name, size);
++    }
++#endif
+ 
+-    int fd = __ashmem_open();
++    fd = __ashmem_open();
+     if (fd < 0) {
+         return fd;
+     }
+@@ -175,7 +275,15 @@ error:
+ 
+ int ashmem_set_prot_region(int fd, int prot)
+ {
+-    int ret = __ashmem_is_ashmem(fd);
++    int ret;
++
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++    if (__ashmem_use_memfd()) {
++        return __memfd_set_prot_region(fd, prot);
++    }
++#endif
++
++    ret = __ashmem_is_ashmem(fd);
+     if (ret < 0) {
+         return ret;
+     }
+@@ -186,8 +294,15 @@ int ashmem_set_prot_region(int fd, int prot)
+ int ashmem_pin_region(int fd, size_t offset, size_t len)
+ {
+     struct ashmem_pin pin = { offset, len };
++    int ret;
++
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++    if (__ashmem_use_memfd()) {
++        return __memfd_check(fd) < 0 ? -1 : ASHMEM_NOT_PURGED;
++    }
++#endif
+ 
+-    int ret = __ashmem_is_ashmem(fd);
++    ret = __ashmem_is_ashmem(fd);
+     if (ret < 0) {
+         return ret;
+     }
+@@ -198,8 +313,15 @@ int ashmem_pin_region(int fd, size_t offset, size_t len)
+ int ashmem_unpin_region(int fd, size_t offset, size_t len)
+ {
+     struct ashmem_pin pin = { offset, len };
++    int ret;
++
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++    if (__ashmem_use_memfd()) {
++        return __memfd_check(fd) < 0 ? -1 : 0;
++    }
++#endif
+ 
+-    int ret = __ashmem_is_ashmem(fd);
++    ret = __ashmem_is_ashmem(fd);
+     if (ret < 0) {
+         return ret;
+     }
+@@ -209,7 +331,15 @@ int ashmem_unpin_region(int fd, size_t offset, size_t len)
+ 
+ int ashmem_get_size_region(int fd)
+ {
+-    int ret = __ashmem_is_ashmem(fd);
++    int ret;
++
++#if defined(LIBCUTILS_ASHMEM_MEMFD)
++    if (__ashmem_use_memfd()) {
++        return __memfd_get_size_region(fd);
++    }
++#endif
++
++    ret = __ashmem_is_ashmem(fd);
+     if (ret < 0) {
+         return ret;
+     }

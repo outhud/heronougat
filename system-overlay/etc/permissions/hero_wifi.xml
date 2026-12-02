@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 9 (D89): the HTC Hero has Wi-Fi (TI wl1251, wpa_supplicant nl80211). SystemServer starts the
+     Wi-Fi service only when this feature is declared; Settings shows Wi-Fi only then. No Wi-Fi Direct. -->
+<permissions>
+    <feature name="android.hardware.wifi" />
+</permissions>

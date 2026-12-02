@@ -1,0 +1,90 @@
+From a4aa87ef79e32c63967ccaf07f9fae26db0b1fec Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 18:40:05 +0000
+Subject: [PATCH 02/20] ARMv6: switch interpreter instead of mterp; ARMv6
+ default ISA features
+
+mterp_arm.S needs ARMv7 (ubfx/sbfx) and VFP. For TARGET_ARCH_VARIANT=armv6,
+build mterp_stub.cc instead of mterp.cc + mterp_arm.S and use
+kSwitchImplKind (the computed-goto interpreter is stubbed out under clang).
+mterp_stub.cc gains MterpShouldSwitchInterpreters, referenced from
+interpreter.cc on paths that are dead when the kind is not Mterp.
+
+runtime/Android.mk also sets the variant's default feature string
+(-smp,-div,atomic_ldrd_strd,-armv7,-vfp).
+
+---
+ runtime/Android.mk                      | 14 ++++++++++++--
+ runtime/interpreter/interpreter.cc      |  7 +++++++
+ runtime/interpreter/mterp/mterp_stub.cc |  5 +++++
+ 3 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/Android.mk b/runtime/Android.mk
+index aa12c83..58a94ca 100644
+--- a/runtime/Android.mk
++++ b/runtime/Android.mk
+@@ -249,9 +249,16 @@ LIBART_TARGET_SRC_FILES := \
+   runtime_android.cc \
+   thread_android.cc
+ 
++# The ARMv6 soft-float variant (ART_ARM_V6) has no mterp: mterp_arm.S needs ARMv7 and VFP.
++ifeq ($(TARGET_ARCH_VARIANT),armv6)
++LIBART_TARGET_SRC_FILES_arm := \
++  interpreter/mterp/mterp_stub.cc
++else
+ LIBART_TARGET_SRC_FILES_arm := \
+   interpreter/mterp/mterp.cc \
+-  interpreter/mterp/out/mterp_arm.S \
++  interpreter/mterp/out/mterp_arm.S
++endif
++LIBART_TARGET_SRC_FILES_arm += \
+   arch/arm/context_arm.cc.arm \
+   arch/arm/entrypoints_init_arm.cc \
+   arch/arm/instruction_set_features_assembly_tests.S \
+@@ -388,7 +395,10 @@ LIBART_HOST_CFLAGS :=
+ LIBART_HOST_DEFAULT_INSTRUCTION_SET_FEATURES := default
+ LIBART_TARGET_DEFAULT_INSTRUCTION_SET_FEATURES := default
+ 2ND_LIBART_TARGET_DEFAULT_INSTRUCTION_SET_FEATURES := default
+-ifeq ($(DEX2OAT_TARGET_ARCH),arm)
++ifeq ($(DEX2OAT_TARGET_ARCH)-$(TARGET_ARCH_VARIANT),arm-armv6)
++  # ARMv6 soft-float variant (ART_ARM_V6): the features of FromVariant("arm1136jf-s").
++  LIBART_TARGET_DEFAULT_INSTRUCTION_SET_FEATURES := -smp,-div,atomic_ldrd_strd,-armv7,-vfp
++else ifeq ($(DEX2OAT_TARGET_ARCH),arm)
+   ifneq (,$(filter $(DEX2OAT_TARGET_CPU_VARIANT),cortex-a15 krait denver))
+     LIBART_TARGET_DEFAULT_INSTRUCTION_SET_FEATURES := atomic_ldrd_strd,div
+   else
+diff --git a/runtime/interpreter/interpreter.cc b/runtime/interpreter/interpreter.cc
+index 8c42b3a..b197296 100644
+--- a/runtime/interpreter/interpreter.cc
++++ b/runtime/interpreter/interpreter.cc
+@@ -240,7 +240,14 @@ static std::ostream& operator<<(std::ostream& os, const InterpreterImplKind& rhs
+   return os;
+ }
+ 
++#if defined(ART_ARM_V6)
++// ARMv6 soft float: mterp_arm.S needs ARMv7 (ubfx/sbfx) and VFP, so it is not built
++// (runtime/Android.mk). Use the portable switch interpreter; the computed-goto one is
++// stubbed out under clang (below).
++static constexpr InterpreterImplKind kInterpreterImplKind = kSwitchImplKind;
++#else
+ static constexpr InterpreterImplKind kInterpreterImplKind = kMterpImplKind;
++#endif
+ 
+ #if defined(__clang__)
+ // Clang 3.4 fails to build the goto interpreter implementation.
+diff --git a/runtime/interpreter/mterp/mterp_stub.cc b/runtime/interpreter/mterp/mterp_stub.cc
+index 7e7337e..ce1320b 100644
+--- a/runtime/interpreter/mterp/mterp_stub.cc
++++ b/runtime/interpreter/mterp/mterp_stub.cc
+@@ -35,6 +35,11 @@ void InitMterpTls(Thread* self) {
+   self->SetMterpAltIBase(nullptr);
+ }
+ 
++// Referenced from interpreter.cc on paths that are dead when kInterpreterImplKind is not Mterp.
++extern "C" bool MterpShouldSwitchInterpreters() {
++  return true;
++}
++
+ /*
+  * The platform-specific implementation must provide this.
+  */

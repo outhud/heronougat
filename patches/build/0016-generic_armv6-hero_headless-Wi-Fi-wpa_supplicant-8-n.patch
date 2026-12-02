@@ -1,0 +1,40 @@
+From 7cdf6a9abe020ffcc3b7354d44bf0b1fdaaac355 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:37:39 +0000
+Subject: [PATCH 16/23] generic_armv6/hero_headless: Wi-Fi (wpa_supplicant 8,
+ nl80211; wpa_supplicant + wpa_cli in the product)
+
+---
+ target/board/generic_armv6/BoardConfig.mk | 6 ++++++
+ target/product/hero_headless.mk           | 7 +++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/target/board/generic_armv6/BoardConfig.mk b/target/board/generic_armv6/BoardConfig.mk
+index 5248226..8ce4de3 100644
+--- a/target/board/generic_armv6/BoardConfig.mk
++++ b/target/board/generic_armv6/BoardConfig.mk
+@@ -10,3 +10,9 @@ WITH_DEXPREOPT := false
+ # Stage 5 (Android userspace on the Hero's 7.x LTS kernel): mainline binder speaks only the 64-bit
+ # protocol (version 8); a 32-bit userspace must use it too (BINDER_IPC_32BIT off).
+ TARGET_USES_64_BIT_BINDER := true
++
++# HTC Hero Wi-Fi (hero-art stage 9, D89): TI wl1251 on SDIO, a mac80211 driver built into the 7.3 kernel
++# (no module to load), firmware ti-connectivity/wl1251-fw.bin, NVS from the board ATAG (htc-hero port-lts 0007).
++# wpa_supplicant 8 with the nl80211 driver; no vendor Wi-Fi HAL (libwifi-hal falls back to its stub).
++WPA_SUPPLICANT_VERSION := VER_0_8_X
++BOARD_WPA_SUPPLICANT_DRIVER := NL80211
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index a82dfbd..635d3f1 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -104,3 +104,10 @@ PRODUCT_PACKAGE_OVERLAYS += vendor/hero/overlay
+ # ("hero-vibrator", FF_RUMBLE), not the timed_output the stock HAL drives (source: hero-art stage6/hal/vibrator-hero).
+ PRODUCT_PACKAGES += \
+     vibrator.hero
++
++# Stage 9 (2026-11-29, D89): Wi-Fi. wpa_supplicant 8 (nl80211; BoardConfig WPA_SUPPLICANT_VERSION) for the
++# wl1251 built into the kernel; wpa_cli for tests. Init service, config template, feature and firmware: hero-art
++# stage6 (ramdisk init.hero.rc, system-overlay, make-images.sh).
++PRODUCT_PACKAGES += \
++    wpa_supplicant \
++    wpa_cli

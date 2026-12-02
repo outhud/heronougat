@@ -1,0 +1,108 @@
+From 8d70e5eefe85c85abdfda289c6910539d54551a5 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:15:04 +0000
+Subject: [PATCH] ARMv6 soft-float (HTC Hero, ARM1136JF-S r1p2) target support
+
+---
+ cc/arm_device.go | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/cc/arm_device.go b/cc/arm_device.go
+index 7212c4f..1e8ebbf 100644
+--- a/cc/arm_device.go
++++ b/cc/arm_device.go
+@@ -92,6 +92,12 @@ var (
+ 			"-D__ARM_ARCH_5E__",
+ 			"-D__ARM_ARCH_5TE__",
+ 		},
++		// ARMv6 soft-float (ARM1136JF-S r1p2, HTC Hero): no Thumb-2, no VFP.
++		"armv6": []string{
++			"-march=armv6",
++			"-mtune=arm1136j-s",
++			"-mfloat-abi=soft",
++		},
+ 		"armv7-a": []string{
+ 			"-march=armv7-a",
+ 			"-mfloat-abi=softfp",
+@@ -181,6 +187,7 @@ func init() {
+ 
+ 	// Architecture variant cflags
+ 	pctx.StaticVariable("armArmv5TECflags", strings.Join(armArchVariantCflags["armv5te"], " "))
++	pctx.StaticVariable("armArmv6Cflags", strings.Join(armArchVariantCflags["armv6"], " "))
+ 	pctx.StaticVariable("armArmv7ACflags", strings.Join(armArchVariantCflags["armv7-a"], " "))
+ 	pctx.StaticVariable("armArmv7ANeonCflags", strings.Join(armArchVariantCflags["armv7-a-neon"], " "))
+ 
+@@ -202,6 +209,8 @@ func init() {
+ 	// Clang cpu variant cflags
+ 	pctx.StaticVariable("armClangArmv5TECflags",
+ 		strings.Join(armClangArchVariantCflags["armv5te"], " "))
++	pctx.StaticVariable("armClangArmv6Cflags",
++		strings.Join(armClangArchVariantCflags["armv6"], " "))
+ 	pctx.StaticVariable("armClangArmv7ACflags",
+ 		strings.Join(armClangArchVariantCflags["armv7-a"], " "))
+ 	pctx.StaticVariable("armClangArmv7ANeonCflags",
+@@ -221,6 +230,7 @@ func init() {
+ var (
+ 	armArchVariantCflagsVar = map[string]string{
+ 		"armv5te":      "${armArmv5TECflags}",
++		"armv6":        "${armArmv6Cflags}",
+ 		"armv7-a":      "${armArmv7ACflags}",
+ 		"armv7-a-neon": "${armArmv7ANeonCflags}",
+ 	}
+@@ -238,6 +248,7 @@ var (
+ 
+ 	armClangArchVariantCflagsVar = map[string]string{
+ 		"armv5te":      "${armClangArmv5TECflags}",
++		"armv6":        "${armClangArmv6Cflags}",
+ 		"armv7-a":      "${armClangArmv7ACflags}",
+ 		"armv7-a-neon": "${armClangArmv7ANeonCflags}",
+ 	}
+@@ -258,6 +269,9 @@ type toolchainArm struct {
+ 	toolchain32Bit
+ 	ldflags                               string
+ 	toolchainCflags, toolchainClangCflags string
++	// armv6 has no Thumb-2: build "thumb" modules as ARM (see
++	// build/core/combo/arch/arm/armv6.mk for why not Thumb-1).
++	forceArm bool
+ }
+ 
+ func (t *toolchainArm) Name() string {
+@@ -301,6 +315,9 @@ func (t *toolchainArm) InstructionSetFlags(isa string) (string, error) {
+ 	case "arm":
+ 		return "${armArmCflags}", nil
+ 	case "thumb", "":
++		if t.forceArm {
++			return "${armArmCflags}", nil
++		}
+ 		return "${armThumbCflags}", nil
+ 	default:
+ 		return t.toolchainBase.InstructionSetFlags(isa)
+@@ -332,6 +349,9 @@ func (t *toolchainArm) ClangInstructionSetFlags(isa string) (string, error) {
+ 	case "arm":
+ 		return "${armClangArmCflags}", nil
+ 	case "thumb", "":
++		if t.forceArm {
++			return "${armClangArmCflags}", nil
++		}
+ 		return "${armClangThumbCflags}", nil
+ 	default:
+ 		return t.toolchainBase.ClangInstructionSetFlags(isa)
+@@ -347,6 +367,10 @@ func armToolchainFactory(arch common.Arch) Toolchain {
+ 	default:
+ 		fixCortexA8 = "-Wl,--no-fix-cortex-a8"
+ 	}
++	forceArm := arch.ArchVariant == "armv6"
++	if forceArm {
++		fixCortexA8 = "-Wl,--no-fix-cortex-a8"
++	}
+ 
+ 	return &toolchainArm{
+ 		toolchainCflags: strings.Join([]string{
+@@ -363,6 +387,7 @@ func armToolchainFactory(arch common.Arch) Toolchain {
+ 			armClangArchVariantCflagsVar[arch.ArchVariant],
+ 			armClangCpuVariantCflagsVar[arch.CpuVariant],
+ 		}, " "),
++		forceArm: forceArm,
+ 	}
+ }
+ 

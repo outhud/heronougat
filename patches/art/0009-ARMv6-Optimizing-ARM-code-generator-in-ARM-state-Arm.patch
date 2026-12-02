@@ -1,0 +1,679 @@
+From bed0909419f19b04ec14c5fe36d6b9df4d35605c Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:14:27 +0000
+Subject: [PATCH 09/20] ARMv6: Optimizing ARM code generator in ARM state
+ (Arm32Assembler), 3c-0 FP fallback
+
+The ARMv6 soft-float variant (ART_ARM_V6, kArmUsesThumb2 == false) compiles kArm as ARM-state
+ARMv6 code; nothing changes when kArmUsesThumb2 is true (stock ARMv7: Thumb-2 as before).
+- CodeGeneratorARM: the assembler member is Arm32Assembler (ARMv6 mode) instead of
+  Thumb2Assembler; GetInstructionSet() is kArm (no Thumb bit, CodeDelta 0).
+- Soft float: no FPU registers allocated or saved (callee-save mask 0, all S blocked);
+  parameters/returns: float as int (r0), double as long (r0-r1), pairs aligned to r2.
+- Sharpening: no movw/movt PC-relative kinds (dex cache arrays base, PC-relative strings) and
+  no literals with linker patches (a literal can have several copies in the in-line pools):
+  strings come from the dex cache; methods from the dex cache unless recursive/string-init/
+  direct; calls are BL (PC-relative, same dex file), call-self, direct or via ArtMethod.
+  EmitLinkerPatches CHECKs that only BL patches exist.
+- Packed switch uses the ARMv6 jump table (add pc, pc, disp + table in line).
+- Intrinsics off (they use cbz/IT/rbit/ldrexd loops/literals/VFP); invokes stay calls.
+- Arm32RelativePatcher: ARM BL imm24 (+/-32 MiB from BL + 8) and an ARM-state thunk
+  (ldr pc, [r0, #entry_point]) for calls out of range; relative_patcher.cc maps kArm to it.
+- trampoline_compiler.cc: ARM-state trampolines (ldr pc, [rX, #offset]).
+- dex2oat / OptimizingCompiler: kArm is not rewritten to kThumb2, and kArm is a supported
+  ISA under soft float on this variant.
+- Stage 3c-0: a method whose graph has any floating-point value (instruction, phi or input)
+  is not compiled (new stat NotCompiledSoftFloat) and such callees are not inlined, so FP
+  stays in the interpreter until the soft-float lowering (3c). GraphUsesFloatingPoint in
+  nodes.{h,cc}; checked after graph building, in the inliner, and again before register
+  allocation (RunOptimizations now returns false to abandon the method).
+
+Tested (QEMU -cpu arm1136,vfp=off): codegen_test 50/50 (generated code executed); Hello
+compiled by the host dex2oat against a host-built boot image runs with output identical to
+the ARMv7 reference, with compiled recursion (inlined, BL to self, StackOverflowError through
+the implicit check), exception unwinding through compiled frames, a compiled proxy handler,
+compiled thread code and all JNI stubs; the symbolized oat file passes the ISA gate.
+
+---
+ compiler/Android.mk                           |  1 +
+ compiler/linker/arm/relative_patcher_arm32.cc | 81 +++++++++++++++++++
+ compiler/linker/arm/relative_patcher_arm32.h  | 58 +++++++++++++
+ compiler/linker/relative_patcher.cc           |  7 ++
+ compiler/optimizing/code_generator_arm.cc     | 79 ++++++++++++++++--
+ compiler/optimizing/code_generator_arm.h      | 11 ++-
+ compiler/optimizing/inliner.cc                |  9 +++
+ compiler/optimizing/intrinsics_arm.cc         |  5 ++
+ compiler/optimizing/nodes.cc                  | 25 ++++++
+ compiler/optimizing/nodes.h                   |  5 ++
+ compiler/optimizing/optimizing_compiler.cc    | 52 +++++++++---
+ .../optimizing/optimizing_compiler_stats.h    |  2 +
+ compiler/trampolines/trampoline_compiler.cc   |  6 +-
+ dex2oat/dex2oat.cc                            |  4 +-
+ 14 files changed, 325 insertions(+), 20 deletions(-)
+ create mode 100644 compiler/linker/arm/relative_patcher_arm32.cc
+ create mode 100644 compiler/linker/arm/relative_patcher_arm32.h
+
+diff --git a/compiler/Android.mk b/compiler/Android.mk
+index e9c22d2..cf605ef 100644
+--- a/compiler/Android.mk
++++ b/compiler/Android.mk
+@@ -87,6 +87,7 @@ LIBART_COMPILER_SRC_FILES := \
+ LIBART_COMPILER_SRC_FILES_arm := \
+ 	jni/quick/arm/calling_convention_arm.cc \
+ 	linker/arm/relative_patcher_arm_base.cc \
++	linker/arm/relative_patcher_arm32.cc \
+ 	linker/arm/relative_patcher_thumb2.cc \
+ 	optimizing/code_generator_arm.cc \
+ 	optimizing/intrinsics_arm.cc \
+diff --git a/compiler/linker/arm/relative_patcher_arm32.cc b/compiler/linker/arm/relative_patcher_arm32.cc
+new file mode 100644
+index 0000000..e6dcee4
+--- /dev/null
++++ b/compiler/linker/arm/relative_patcher_arm32.cc
+@@ -0,0 +1,81 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "linker/arm/relative_patcher_arm32.h"
++
++#include "art_method.h"
++#include "compiled_method.h"
++#include "utils/arm/assembler_arm32.h"
++
++namespace art {
++namespace linker {
++
++Arm32RelativePatcher::Arm32RelativePatcher(RelativePatcherTargetProvider* provider)
++    : ArmBaseRelativePatcher(provider, kArm, CompileThunkCode(),
++                             kMaxPositiveDisplacement, kMaxNegativeDisplacement) {
++}
++
++void Arm32RelativePatcher::PatchCall(std::vector<uint8_t>* code,
++                                     uint32_t literal_offset,
++                                     uint32_t patch_offset,
++                                     uint32_t target_offset) {
++  DCHECK_LE(literal_offset + 4u, code->size());
++  DCHECK_EQ(literal_offset & 3u, 0u);
++  DCHECK_EQ(patch_offset & 3u, 0u);
++  DCHECK_EQ(target_offset & 3u, 0u);  // ARM state: no mode bit.
++  uint32_t displacement = CalculateDisplacement(patch_offset, target_offset);
++  displacement -= kPcDisplacement;
++  DCHECK_EQ(displacement & 3u, 0u);
++  DCHECK((displacement >> 25) == 0u || (displacement >> 25) == 127u);  // 26-bit signed.
++  uint8_t* addr = &(*code)[literal_offset];
++  uint32_t insn = static_cast<uint32_t>(addr[0]) | (static_cast<uint32_t>(addr[1]) << 8) |
++                  (static_cast<uint32_t>(addr[2]) << 16) | (static_cast<uint32_t>(addr[3]) << 24);
++  // Check that we're just overwriting an existing BL (unconditional).
++  CHECK_EQ(insn & 0xff000000u, 0xeb000000u) << std::hex << insn;
++  insn = 0xeb000000u | ((displacement >> 2) & 0x00ffffffu);
++  addr[0] = insn & 0xffu;
++  addr[1] = (insn >> 8) & 0xffu;
++  addr[2] = (insn >> 16) & 0xffu;
++  addr[3] = (insn >> 24) & 0xffu;
++}
++
++void Arm32RelativePatcher::PatchPcRelativeReference(std::vector<uint8_t>* code ATTRIBUTE_UNUSED,
++                                                    const LinkerPatch& patch ATTRIBUTE_UNUSED,
++                                                    uint32_t patch_offset ATTRIBUTE_UNUSED,
++                                                    uint32_t target_offset ATTRIBUTE_UNUSED) {
++  LOG(FATAL) << "The ARMv6 code generator emits no PC-relative references";
++  UNREACHABLE();
++}
++
++std::vector<uint8_t> Arm32RelativePatcher::CompileThunkCode() {
++  // The thunk just uses the entry point in the ArtMethod. This works even for calls
++  // to the generic JNI and interpreter trampolines.
++  ArenaPool pool;
++  ArenaAllocator arena(&pool);
++  arm::Arm32Assembler assembler(&arena, /* armv6 */ true);
++  assembler.LoadFromOffset(
++      arm::kLoadWord, arm::PC, arm::R0,
++      ArtMethod::EntryPointFromQuickCompiledCodeOffset(kArmPointerSize).Int32Value());
++  assembler.bkpt(0);
++  assembler.FinalizeCode();
++  std::vector<uint8_t> thunk_code(assembler.CodeSize());
++  MemoryRegion code(thunk_code.data(), thunk_code.size());
++  assembler.FinalizeInstructions(code);
++  return thunk_code;
++}
++
++}  // namespace linker
++}  // namespace art
+diff --git a/compiler/linker/arm/relative_patcher_arm32.h b/compiler/linker/arm/relative_patcher_arm32.h
+new file mode 100644
+index 0000000..b95f0fe
+--- /dev/null
++++ b/compiler/linker/arm/relative_patcher_arm32.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef ART_COMPILER_LINKER_ARM_RELATIVE_PATCHER_ARM32_H_
++#define ART_COMPILER_LINKER_ARM_RELATIVE_PATCHER_ARM32_H_
++
++#include "linker/arm/relative_patcher_arm_base.h"
++
++namespace art {
++namespace linker {
++
++// Relative patcher for ARM-state code (the ARMv6 variant, ART_ARM_V6): calls are ARM `BL`
++// with a 24-bit word offset (+/-32 MiB from the BL + 8), and the thunk for calls out of
++// range is the ARM `ldr pc, [r0, #entry_point_offset]`. The ARMv6 code generator emits no
++// PC-relative (movw/movt) references, so there is nothing else to patch.
++class Arm32RelativePatcher FINAL : public ArmBaseRelativePatcher {
++ public:
++  explicit Arm32RelativePatcher(RelativePatcherTargetProvider* provider);
++
++  void PatchCall(std::vector<uint8_t>* code,
++                 uint32_t literal_offset,
++                 uint32_t patch_offset,
++                 uint32_t target_offset) OVERRIDE;
++  void PatchPcRelativeReference(std::vector<uint8_t>* code,
++                                const LinkerPatch& patch,
++                                uint32_t patch_offset,
++                                uint32_t target_offset) OVERRIDE;
++
++ private:
++  static std::vector<uint8_t> CompileThunkCode();
++
++  // In ARM state the PC reads 8 bytes ahead of the instruction.
++  static constexpr int32_t kPcDisplacement = 8;
++
++  // Signed 26-bit displacement (24 bits of words) from the BL + 8, measured from the patch.
++  static constexpr uint32_t kMaxPositiveDisplacement = (1u << 25) - 4u + kPcDisplacement;
++  static constexpr uint32_t kMaxNegativeDisplacement = (1u << 25) - kPcDisplacement;
++
++  DISALLOW_COPY_AND_ASSIGN(Arm32RelativePatcher);
++};
++
++}  // namespace linker
++}  // namespace art
++
++#endif  // ART_COMPILER_LINKER_ARM_RELATIVE_PATCHER_ARM32_H_
+diff --git a/compiler/linker/relative_patcher.cc b/compiler/linker/relative_patcher.cc
+index 3a22983..8ff9ad9 100644
+--- a/compiler/linker/relative_patcher.cc
++++ b/compiler/linker/relative_patcher.cc
+@@ -16,7 +16,10 @@
+ 
+ #include "linker/relative_patcher.h"
+ 
++#include "globals.h"
++
+ #ifdef ART_ENABLE_CODEGEN_arm
++#include "linker/arm/relative_patcher_arm32.h"
+ #include "linker/arm/relative_patcher_thumb2.h"
+ #endif
+ #ifdef ART_ENABLE_CODEGEN_arm64
+@@ -86,6 +89,10 @@ std::unique_ptr<RelativePatcher> RelativePatcher::Create(
+ #endif
+ #ifdef ART_ENABLE_CODEGEN_arm
+     case kArm:
++      if (!kArmUsesThumb2) {
++        // The ARMv6 variant (ART_ARM_V6) generates ARM-state code for "arm".
++        return std::unique_ptr<RelativePatcher>(new Arm32RelativePatcher(provider));
++      }
+       // Fall through: we generate Thumb2 code for "arm".
+     case kThumb2:
+       return std::unique_ptr<RelativePatcher>(new Thumb2RelativePatcher(provider));
+diff --git a/compiler/optimizing/code_generator_arm.cc b/compiler/optimizing/code_generator_arm.cc
+index 45e9b58..9146925 100644
+--- a/compiler/optimizing/code_generator_arm.cc
++++ b/compiler/optimizing/code_generator_arm.cc
+@@ -769,8 +769,11 @@ CodeGeneratorARM::CodeGeneratorARM(HGraph* graph,
+                     kNumberOfRegisterPairs,
+                     ComputeRegisterMask(reinterpret_cast<const int*>(kCoreCalleeSaves),
+                                         arraysize(kCoreCalleeSaves)),
+-                    ComputeRegisterMask(reinterpret_cast<const int*>(kFpuCalleeSaves),
+-                                        arraysize(kFpuCalleeSaves)),
++                    // Soft float (the ARMv6 variant): no FP registers are allocated or saved.
++                    kArm32QuickCodeUseSoftFloat
++                        ? 0u
++                        : ComputeRegisterMask(reinterpret_cast<const int*>(kFpuCalleeSaves),
++                                              arraysize(kFpuCalleeSaves)),
+                     compiler_options,
+                     stats),
+       block_labels_(nullptr),
+@@ -839,6 +842,13 @@ void CodeGeneratorARM::SetupBlockedRegisters() const {
+   // Reserve temp register.
+   blocked_core_registers_[IP] = true;
+ 
++  if (kArm32QuickCodeUseSoftFloat) {
++    // Soft float (the ARMv6 variant): there may be no FPU; FP values live in core registers.
++    for (size_t i = 0; i < kNumberOfSRegisters; ++i) {
++      blocked_fpu_registers_[i] = true;
++    }
++  }
++
+   if (GetGraph()->IsDebuggable()) {
+     // Stubs do not save callee-save floating point registers. If the graph
+     // is debuggable, we need to deal with these registers differently. For
+@@ -955,6 +965,14 @@ void CodeGeneratorARM::Bind(HBasicBlock* block) {
+ }
+ 
+ Location InvokeDexCallingConventionVisitorARM::GetNextLocation(Primitive::Type type) {
++  if (kArm32QuickCodeUseSoftFloat) {
++    // Soft-float managed ABI (the ARMv6 variant): float is passed as int, double as long.
++    if (type == Primitive::kPrimFloat) {
++      type = Primitive::kPrimInt;
++    } else if (type == Primitive::kPrimDouble) {
++      type = Primitive::kPrimLong;
++    }
++  }
+   switch (type) {
+     case Primitive::kPrimBoolean:
+     case Primitive::kPrimByte:
+@@ -1031,6 +1049,14 @@ Location InvokeDexCallingConventionVisitorARM::GetNextLocation(Primitive::Type t
+ }
+ 
+ Location InvokeDexCallingConventionVisitorARM::GetReturnLocation(Primitive::Type type) const {
++  if (kArm32QuickCodeUseSoftFloat) {
++    // Soft-float managed ABI (the ARMv6 variant): float is returned in r0, double in r0-r1.
++    if (type == Primitive::kPrimFloat) {
++      return Location::RegisterLocation(R0);
++    } else if (type == Primitive::kPrimDouble) {
++      return Location::RegisterPairLocation(R0, R1);
++    }
++  }
+   switch (type) {
+     case Primitive::kPrimBoolean:
+     case Primitive::kPrimByte:
+@@ -5164,6 +5190,14 @@ void InstructionCodeGeneratorARM::GenerateClassInitializationCheck(
+ 
+ HLoadString::LoadKind CodeGeneratorARM::GetSupportedLoadStringKind(
+     HLoadString::LoadKind desired_string_load_kind) {
++  if (!kArmUsesThumb2) {
++    // The ARMv6 variant: no movw/movt PC-relative sequences, and no literals that carry linker
++    // patches (a literal may have several copies in the in-line literal pools). The string
++    // comes from the dex cache.
++    return (desired_string_load_kind == HLoadString::LoadKind::kDexCacheAddress)
++        ? desired_string_load_kind
++        : HLoadString::LoadKind::kDexCacheViaMethod;
++  }
+   if (kEmitCompilerReadBarrier) {
+     switch (desired_string_load_kind) {
+       case HLoadString::LoadKind::kBootImageLinkTimeAddress:
+@@ -6261,6 +6295,30 @@ HInvokeStaticOrDirect::DispatchInfo CodeGeneratorARM::GetSupportedInvokeStaticOr
+       const HInvokeStaticOrDirect::DispatchInfo& desired_dispatch_info,
+       MethodReference target_method) {
+   HInvokeStaticOrDirect::DispatchInfo dispatch_info = desired_dispatch_info;
++  if (!kArmUsesThumb2) {
++    // The ARMv6 variant: no movw/movt PC-relative dex cache base and no patched literals (see
++    // GetSupportedLoadStringKind). The method comes from the dex cache unless it is known
++    // (recursive, string init, or a JIT address); calls are BL (PC-relative, patched by the
++    // Arm32RelativePatcher), a call to self, or through ArtMethod's entry point.
++    switch (dispatch_info.method_load_kind) {
++      case HInvokeStaticOrDirect::MethodLoadKind::kDirectAddressWithFixup:
++      case HInvokeStaticOrDirect::MethodLoadKind::kDexCachePcRelative:
++        dispatch_info.method_load_kind = HInvokeStaticOrDirect::MethodLoadKind::kDexCacheViaMethod;
++        dispatch_info.method_load_data = 0u;
++        break;
++      default:
++        break;
++    }
++    if (dispatch_info.code_ptr_location ==
++            HInvokeStaticOrDirect::CodePtrLocation::kCallDirectWithFixup ||
++        (dispatch_info.code_ptr_location ==
++             HInvokeStaticOrDirect::CodePtrLocation::kCallPCRelative &&
++         &GetGraph()->GetDexFile() != target_method.dex_file)) {
++      dispatch_info.code_ptr_location = HInvokeStaticOrDirect::CodePtrLocation::kCallArtMethod;
++      dispatch_info.direct_code_ptr = 0u;
++    }
++    return dispatch_info;
++  }
+   // We disable pc-relative load when there is an irreducible loop, as the optimization
+   // is incompatible with it.
+   // TODO: Create as many ArmDexCacheArraysBase instructions as needed for methods
+@@ -6480,6 +6538,15 @@ Literal* CodeGeneratorARM::DeduplicateDexCacheAddressLiteral(uint32_t address) {
+ 
+ void CodeGeneratorARM::EmitLinkerPatches(ArenaVector<LinkerPatch>* linker_patches) {
+   DCHECK(linker_patches->empty());
++  if (!kArmUsesThumb2) {
++    // The ARMv6 variant patches only BL calls (see GetSupportedInvokeStaticOrDirectDispatch).
++    CHECK(method_patches_.empty());
++    CHECK(call_patches_.empty());
++    CHECK(pc_relative_dex_cache_patches_.empty());
++    CHECK(boot_image_string_patches_.empty());
++    CHECK(pc_relative_string_patches_.empty());
++    CHECK(boot_image_address_patches_.empty());
++  }
+   size_t size =
+       method_patches_.size() +
+       call_patches_.size() +
+@@ -6635,7 +6702,7 @@ void LocationsBuilderARM::VisitPackedSwitch(HPackedSwitch* switch_instr) {
+       new (GetGraph()->GetArena()) LocationSummary(switch_instr, LocationSummary::kNoCall);
+   locations->SetInAt(0, Location::RequiresRegister());
+   if (switch_instr->GetNumEntries() > kPackedSwitchCompareJumpThreshold &&
+-      codegen_->GetAssembler()->IsThumb()) {
++      (codegen_->GetAssembler()->IsThumb() || !kArmUsesThumb2)) {  // ARMv6 Arm32 has tables.
+     locations->AddTemp(Location::RequiresRegister());  // We need a temp for the table base.
+     if (switch_instr->GetStartValue() != 0) {
+       locations->AddTemp(Location::RequiresRegister());  // We need a temp for the bias.
+@@ -6650,7 +6717,8 @@ void InstructionCodeGeneratorARM::VisitPackedSwitch(HPackedSwitch* switch_instr)
+   Register value_reg = locations->InAt(0).AsRegister<Register>();
+   HBasicBlock* default_block = switch_instr->GetDefaultBlock();
+ 
+-  if (num_entries <= kPackedSwitchCompareJumpThreshold || !codegen_->GetAssembler()->IsThumb()) {
++  if (num_entries <= kPackedSwitchCompareJumpThreshold ||
++      !(codegen_->GetAssembler()->IsThumb() || !kArmUsesThumb2)) {
+     // Create a series of compare/jumps.
+     Register temp_reg = IP;
+     // Note: It is fine for the below AddConstantSetFlags() using IP register to temporarily store
+@@ -6708,7 +6776,8 @@ void InstructionCodeGeneratorARM::VisitPackedSwitch(HPackedSwitch* switch_instr)
+     // Load the displacement from the table.
+     __ ldr(temp_reg, Address(temp_reg, key_reg, Shift::LSL, 2));
+ 
+-    // Dispatch is a direct add to the PC (for Thumb2).
++    // Dispatch is a direct add to the PC (for Thumb2; ARMv6 ARM state: `add pc, pc, disp`
++    // followed by the table).
+     __ EmitJumpTableDispatch(table, temp_reg);
+   }
+ }
+diff --git a/compiler/optimizing/code_generator_arm.h b/compiler/optimizing/code_generator_arm.h
+index 0020f7b..1eb8409 100644
+--- a/compiler/optimizing/code_generator_arm.h
++++ b/compiler/optimizing/code_generator_arm.h
+@@ -22,6 +22,8 @@
+ #include "driver/compiler_options.h"
+ #include "nodes.h"
+ #include "parallel_move_resolver.h"
++#include "globals.h"
++#include "utils/arm/assembler_arm32.h"
+ #include "utils/arm/assembler_thumb2.h"
+ #include "utils/string_reference.h"
+ 
+@@ -30,6 +32,11 @@ namespace arm {
+ 
+ class CodeGeneratorARM;
+ 
++// The ARMv6 soft-float variant (ART_ARM_V6, kArmUsesThumb2 == false) generates ARM-state
++// ARMv6 code with the Arm32 assembler in ARMv6 mode; every other build generates Thumb-2.
++using CodeGeneratorARMAssembler =
++    std::conditional<kArmUsesThumb2, Thumb2Assembler, Arm32Assembler>::type;
++
+ // Use a local definition to prevent copying mistakes.
+ static constexpr size_t kArmWordSize = kArmPointerSize;
+ static constexpr size_t kArmBitsPerWord = kArmWordSize * kBitsPerByte;
+@@ -356,7 +363,7 @@ class CodeGeneratorARM : public CodeGenerator {
+   }
+ 
+   InstructionSet GetInstructionSet() const OVERRIDE {
+-    return InstructionSet::kThumb2;
++    return kArmUsesThumb2 ? InstructionSet::kThumb2 : InstructionSet::kArm;
+   }
+ 
+   // Helper method to move a 32bits value between two locations.
+@@ -551,7 +558,7 @@ class CodeGeneratorARM : public CodeGenerator {
+   LocationsBuilderARM location_builder_;
+   InstructionCodeGeneratorARM instruction_visitor_;
+   ParallelMoveResolverARM move_resolver_;
+-  Thumb2Assembler assembler_;
++  CodeGeneratorARMAssembler assembler_;
+   const ArmInstructionSetFeatures& isa_features_;
+ 
+   // Deduplication map for 32-bit literals, used for non-patchable boot image addresses.
+diff --git a/compiler/optimizing/inliner.cc b/compiler/optimizing/inliner.cc
+index c8a983b..08d8ebd 100644
+--- a/compiler/optimizing/inliner.cc
++++ b/compiler/optimizing/inliner.cc
+@@ -1172,6 +1172,15 @@ bool HInliner::TryBuildAndInlineHelper(HInvoke* invoke_instruction,
+     return false;
+   }
+ 
++  if (kArm32QuickCodeUseSoftFloat && codegen_->GetInstructionSet() == kArm &&
++      GraphUsesFloatingPoint(callee_graph)) {
++    // ARMv6 soft-float variant, stage 3c-0: methods with floating point are not compiled, so
++    // they are not inlined either.
++    VLOG(compiler) << "Method " << PrettyMethod(method_index, callee_dex_file)
++                   << " is not inlined because it uses floating point (soft float)";
++    return false;
++  }
++
+   HReversePostOrderIterator it(*callee_graph);
+   it.Advance();  // Past the entry block, it does not contain instructions that prevent inlining.
+   size_t number_of_instructions = 0;
+diff --git a/compiler/optimizing/intrinsics_arm.cc b/compiler/optimizing/intrinsics_arm.cc
+index 6c253ad..b7cde35 100644
+--- a/compiler/optimizing/intrinsics_arm.cc
++++ b/compiler/optimizing/intrinsics_arm.cc
+@@ -42,6 +42,11 @@ ArenaAllocator* IntrinsicCodeGeneratorARM::GetAllocator() {
+ using IntrinsicSlowPathARM = IntrinsicSlowPath<InvokeDexCallingConventionVisitorARM>;
+ 
+ bool IntrinsicLocationsBuilderARM::TryDispatch(HInvoke* invoke) {
++  if (!kArmUsesThumb2) {
++    // The ARMv6 variant: the intrinsics use Thumb-2/ARMv7 forms (cbz, IT, rbit, ldrexd loops,
++    // literals) and VFP. None is enabled yet; the invoke is a normal call, which is correct.
++    return false;
++  }
+   Dispatch(invoke);
+   LocationSummary* res = invoke->GetLocations();
+   if (res == nullptr) {
+diff --git a/compiler/optimizing/nodes.cc b/compiler/optimizing/nodes.cc
+index ca76bc0..d2b5340 100644
+--- a/compiler/optimizing/nodes.cc
++++ b/compiler/optimizing/nodes.cc
+@@ -2581,4 +2581,29 @@ std::ostream& operator<<(std::ostream& os, TypeCheckKind rhs) {
+   }
+ }
+ 
++bool GraphUsesFloatingPoint(HGraph* graph) {
++  for (HBasicBlock* block : graph->GetBlocks()) {
++    if (block == nullptr) {
++      continue;
++    }
++    for (HInstructionIterator it(block->GetPhis()); !it.Done(); it.Advance()) {
++      if (Primitive::IsFloatingPointType(it.Current()->GetType())) {
++        return true;
++      }
++    }
++    for (HInstructionIterator it(block->GetInstructions()); !it.Done(); it.Advance()) {
++      HInstruction* instruction = it.Current();
++      if (Primitive::IsFloatingPointType(instruction->GetType())) {
++        return true;
++      }
++      for (size_t i = 0, e = instruction->InputCount(); i != e; ++i) {
++        if (Primitive::IsFloatingPointType(instruction->InputAt(i)->GetType())) {
++          return true;
++        }
++      }
++    }
++  }
++  return false;
++}
++
+ }  // namespace art
+diff --git a/compiler/optimizing/nodes.h b/compiler/optimizing/nodes.h
+index f3915a2..0abddce 100644
+--- a/compiler/optimizing/nodes.h
++++ b/compiler/optimizing/nodes.h
+@@ -6597,6 +6597,11 @@ inline void MakeRoomFor(ArenaVector<HBasicBlock*>* blocks,
+   std::copy_backward(blocks->begin() + after + 1u, blocks->begin() + old_size, blocks->end());
+ }
+ 
++// Does any value in `graph` (instruction or phi) have a floating-point type? Used by the ARMv6
++// soft-float variant before soft-float lowering exists (stage 3c-0): such methods are not
++// compiled, and such callees are not inlined, so they stay interpreted.
++bool GraphUsesFloatingPoint(HGraph* graph);
++
+ }  // namespace art
+ 
+ #endif  // ART_COMPILER_OPTIMIZING_NODES_H_
+diff --git a/compiler/optimizing/optimizing_compiler.cc b/compiler/optimizing/optimizing_compiler.cc
+index c9a4bfe..de08611 100644
+--- a/compiler/optimizing/optimizing_compiler.cc
++++ b/compiler/optimizing/optimizing_compiler.cc
+@@ -368,8 +368,10 @@ bool OptimizingCompiler::CanCompileMethod(uint32_t method_idx ATTRIBUTE_UNUSED,
+   return true;
+ }
+ 
++// The ARMv6 soft-float variant (ART_ARM_V6) compiles kArm as ARM-state ARMv6 code; methods that
++// use floating point are not compiled yet (see SoftFloatRejects).
+ static bool IsInstructionSetSupported(InstructionSet instruction_set) {
+-  return (instruction_set == kArm && !kArm32QuickCodeUseSoftFloat)
++  return (instruction_set == kArm && (!kArm32QuickCodeUseSoftFloat || !kArmUsesThumb2))
+       || instruction_set == kArm64
+       || (instruction_set == kThumb2 && !kArm32QuickCodeUseSoftFloat)
+       || instruction_set == kMips
+@@ -498,7 +500,20 @@ static void AllocateRegisters(HGraph* graph,
+   }
+ }
+ 
+-static void RunOptimizations(HGraph* graph,
++// Stage 3c-0 of the ARMv6 soft-float variant: there is no soft-float lowering yet, so a method
++// with any floating-point value is not compiled (it stays interpreted).
++static bool SoftFloatRejects(InstructionSet instruction_set, HGraph* graph) {
++  return kArm32QuickCodeUseSoftFloat && instruction_set == kArm && GraphUsesFloatingPoint(graph);
++}
++
++static void MaybeRecordStat(OptimizingCompilerStats* stats, MethodCompilationStat stat) {
++  if (stats != nullptr) {
++    stats->RecordStat(stat);
++  }
++}
++
++// Returns false if the method must not be compiled after all.
++static bool RunOptimizations(HGraph* graph,
+                              CodeGenerator* codegen,
+                              CompilerDriver* driver,
+                              OptimizingCompilerStats* stats,
+@@ -560,8 +575,15 @@ static void RunOptimizations(HGraph* graph,
+   };
+   RunOptimizations(optimizations2, arraysize(optimizations2), pass_observer);
+ 
++  if (SoftFloatRejects(driver->GetInstructionSet(), graph)) {
++    // Safety net: the graph was checked after building and callees with floating point are
++    // not inlined, so no optimization should have introduced it.
++    MaybeRecordStat(stats, MethodCompilationStat::kNotCompiledSoftFloat);
++    return false;
++  }
+   RunArchOptimizations(driver->GetInstructionSet(), graph, codegen, stats, pass_observer);
+   AllocateRegisters(graph, codegen, pass_observer);
++  return true;
+ }
+ 
+ static ArenaVector<LinkerPatch> EmitAndSortLinkerPatches(CodeGenerator* codegen) {
+@@ -623,7 +645,8 @@ CodeGenerator* OptimizingCompiler::TryCompile(ArenaAllocator* arena,
+ 
+   // Always use the Thumb-2 assembler: some runtime functionality
+   // (like implicit stack overflow checks) assume Thumb-2.
+-  if (instruction_set == kArm) {
++  // (Except on the ARMv6 variant, which has no Thumb-2: ARM state, kArm.)
++  if (instruction_set == kArm && kArmUsesThumb2) {
+     instruction_set = kThumb2;
+   }
+ 
+@@ -769,13 +792,22 @@ CodeGenerator* OptimizingCompiler::TryCompile(ArenaAllocator* arena,
+       }
+     }
+ 
+-    RunOptimizations(graph,
+-                     codegen.get(),
+-                     compiler_driver,
+-                     compilation_stats_.get(),
+-                     dex_compilation_unit,
+-                     &pass_observer,
+-                     &handles);
++    if (SoftFloatRejects(instruction_set, graph)) {
++      MaybeRecordStat(MethodCompilationStat::kNotCompiledSoftFloat);
++      pass_observer.SetGraphInBadState();
++      return nullptr;
++    }
++
++    if (!RunOptimizations(graph,
++                          codegen.get(),
++                          compiler_driver,
++                          compilation_stats_.get(),
++                          dex_compilation_unit,
++                          &pass_observer,
++                          &handles)) {
++      pass_observer.SetGraphInBadState();
++      return nullptr;
++    }
+ 
+     codegen->Compile(code_allocator);
+     pass_observer.DumpDisassembly();
+diff --git a/compiler/optimizing/optimizing_compiler_stats.h b/compiler/optimizing/optimizing_compiler_stats.h
+index 9cc6ea4..739b1a6 100644
+--- a/compiler/optimizing/optimizing_compiler_stats.h
++++ b/compiler/optimizing/optimizing_compiler_stats.h
+@@ -52,6 +52,7 @@ enum MethodCompilationStat {
+   kNotCompiledUnsupportedIsa,
+   kNotCompiledVerificationError,
+   kNotCompiledVerifyAtRuntime,
++  kNotCompiledSoftFloat,
+   kInlinedMonomorphicCall,
+   kInlinedPolymorphicCall,
+   kMonomorphicCall,
+@@ -130,6 +131,7 @@ class OptimizingCompilerStats {
+       case kNotCompiledUnsupportedIsa : name = "NotCompiledUnsupportedIsa"; break;
+       case kNotCompiledVerificationError : name = "NotCompiledVerificationError"; break;
+       case kNotCompiledVerifyAtRuntime : name = "NotCompiledVerifyAtRuntime"; break;
++      case kNotCompiledSoftFloat : name = "NotCompiledSoftFloat"; break;
+       case kInlinedMonomorphicCall: name = "InlinedMonomorphicCall"; break;
+       case kInlinedPolymorphicCall: name = "InlinedPolymorphicCall"; break;
+       case kMonomorphicCall: name = "MonomorphicCall"; break;
+diff --git a/compiler/trampolines/trampoline_compiler.cc b/compiler/trampolines/trampoline_compiler.cc
+index 1ee1c4d..9a966ee 100644
+--- a/compiler/trampolines/trampoline_compiler.cc
++++ b/compiler/trampolines/trampoline_compiler.cc
+@@ -20,6 +20,8 @@
+ #include "jni_env_ext.h"
+ 
+ #ifdef ART_ENABLE_CODEGEN_arm
++#include "globals.h"
++#include "utils/arm/assembler_arm32.h"
+ #include "utils/arm/assembler_thumb2.h"
+ #endif
+ 
+@@ -51,7 +53,9 @@ namespace art {
+ namespace arm {
+ static std::unique_ptr<const std::vector<uint8_t>> CreateTrampoline(
+     ArenaAllocator* arena, EntryPointCallingConvention abi, ThreadOffset<4> offset) {
+-  Thumb2Assembler assembler(arena);
++  // The ARMv6 variant (ART_ARM_V6) runs ARM-state code: `ldr pc, [rX, #offset]` in ARM state.
++  typename std::conditional<kArmUsesThumb2, Thumb2Assembler, Arm32Assembler>::type
++      assembler(arena);
+ 
+   switch (abi) {
+     case kInterpreterAbi:  // Thread* is first argument (R0) in interpreter ABI.
+diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
+index 729d712..291fc0e 100644
+--- a/dex2oat/dex2oat.cc
++++ b/dex2oat/dex2oat.cc
+@@ -611,8 +611,8 @@ class Dex2Oat FINAL {
+     strncpy(buf.get(), instruction_set_str.data(), instruction_set_str.length());
+     buf.get()[instruction_set_str.length()] = 0;
+     instruction_set_ = GetInstructionSetFromString(buf.get());
+-    // arm actually means thumb2.
+-    if (instruction_set_ == InstructionSet::kArm) {
++    // arm actually means thumb2 (except on the ARMv6 variant, ART_ARM_V6: ARM state, no Thumb-2).
++    if (instruction_set_ == InstructionSet::kArm && kArmUsesThumb2) {
+       instruction_set_ = InstructionSet::kThumb2;
+     }
+   }

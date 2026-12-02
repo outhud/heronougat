@@ -1,0 +1,147 @@
+From 973465ea14f4fa31ce460a766735304241fe0b77 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:29:15 +0000
+Subject: [PATCH 2/4] lmkd: hero_pressure: kill cached apps on critical memory
+ pressure or a nearly full swap (no in-kernel lowmemorykiller on 7.3)
+
+---
+ lmkd/Android.mk |  2 +-
+ lmkd/lmkd.c     | 77 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/lmkd/Android.mk b/lmkd/Android.mk
+index 8c88661..8980d1c 100644
+--- a/lmkd/Android.mk
++++ b/lmkd/Android.mk
+@@ -2,7 +2,7 @@ LOCAL_PATH:= $(call my-dir)
+ include $(CLEAR_VARS)
+ 
+ LOCAL_SRC_FILES := lmkd.c
+-LOCAL_SHARED_LIBRARIES := liblog libm libc libprocessgroup
++LOCAL_SHARED_LIBRARIES := liblog libm libc libprocessgroup libcutils
+ LOCAL_CFLAGS := -Werror
+ 
+ LOCAL_MODULE := lmkd
+diff --git a/lmkd/lmkd.c b/lmkd/lmkd.c
+index afc81ed..019aa7a 100644
+--- a/lmkd/lmkd.c
++++ b/lmkd/lmkd.c
+@@ -30,6 +30,7 @@
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
++#include <cutils/properties.h>
+ #include <cutils/sockets.h>
+ #include <log/log.h>
+ #include <processgroup/processgroup.h>
+@@ -66,6 +67,16 @@ static int use_inkernel_interface = 1;
+ 
+ /* memory pressure level medium event */
+ static int mpevfd;
++/*
++ * Hero (ARMv6, 225 MB, kernel 7.3 without the in-kernel lowmemorykiller; hero-art stage 7, D84): the
++ * memcg path below kills only when free AND file pages are both under minfree. With 8 apps started the phone
++ * sat at ~100 MB of file pages that were the thrashing working set, zram full, load 7, and nothing was killed.
++ * ro.lmk.hero_pressure (default 1) adds: a "critical" pressure event, or a "low" one with swap nearly full,
++ * kills the least important cached process (adj >= 900, then 800, then 700), whatever the file count.
++ */
++static int hero_pressure = 1;
++static int mpevfd_crit = -1;
++#define HERO_KILL_ADJS { 900, 800, 700 }
+ 
+ /* control socket listen and data */
+ static int ctrl_lfd;
+@@ -629,6 +640,60 @@ retry:
+     return 0;
+ }
+ 
++static int hero_swap_low(void) {
++    char buf[2048];
++    long total = -1, freek = -1;
++    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
++    ssize_t n;
++    char *p;
++
++    if (fd < 0)
++        return 0;
++    n = read_all(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n <= 0)
++        return 0;
++    buf[n] = 0;
++    if ((p = strstr(buf, "SwapTotal:")))
++        total = strtol(p + 10, NULL, 10);
++    if ((p = strstr(buf, "SwapFree:")))
++        freek = strtol(p + 9, NULL, 10);
++    return total > 0 && freek >= 0 && freek * 10 < total;
++}
++
++static int hero_kill_cached(const char *why) {
++    static const int adjs[] = HERO_KILL_ADJS;
++    unsigned int a;
++    int i, killed;
++
++    for (a = 0; a < ARRAY_SIZE(adjs); a++) {
++        for (i = OOM_SCORE_ADJ_MAX; i >= adjs[a]; i--) {
++            struct proc *procp;
++retry:
++            procp = proc_adj_lru(i);
++            if (!procp)
++                continue;
++            ALOGI("hero_pressure: %s, adj floor %d", why, adjs[a]);
++            killed = kill_one_process(procp, 0, 0, 0, adjs[a], true);
++            if (killed < 0)
++                goto retry;
++            kill_lasttime = time(NULL);
++            return killed;
++        }
++    }
++    return 0;
++}
++
++static void mp_event_crit(uint32_t events __unused) {
++    unsigned long long evcount;
++
++    if (read(mpevfd_crit, &evcount, sizeof(evcount)) < 0)
++        ALOGE("Error reading critical pressure event fd; errno=%d", errno);
++    if (time(NULL) - kill_lasttime < KILL_TIMEOUT)
++        return;
++    hero_kill_cached("critical memory pressure");
++}
++
+ static void mp_event(uint32_t events __unused) {
+     int ret;
+     unsigned long long evcount;
+@@ -646,6 +711,9 @@ static void mp_event(uint32_t events __unused) {
+     if (time(NULL) - kill_lasttime < KILL_TIMEOUT)
+         return;
+ 
++    if (hero_pressure && hero_swap_low() && hero_kill_cached("swap nearly full") > 0)
++        return;
++
+     while (zoneinfo_parse(&mi) < 0) {
+         // Failed to read /proc/zoneinfo, assume ENOMEM and kill something
+         find_and_kill_process(0, 0, true);
+@@ -712,7 +780,10 @@ static int init_mp(char *levelstr, void *event_handler)
+         goto err;
+     }
+     maxevents++;
+-    mpevfd = evfd;
++    if (event_handler == (void *)&mp_event_crit)
++        mpevfd_crit = evfd;
++    else
++        mpevfd = evfd;
+     return 0;
+ 
+ err:
+@@ -769,6 +840,10 @@ static int init(void) {
+         ret = init_mp(MEMPRESSURE_WATCH_LEVEL, (void *)&mp_event);
+         if (ret)
+             ALOGE("Kernel does not support memory pressure events or in-kernel low memory killer");
++        hero_pressure = property_get_bool("ro.lmk.hero_pressure", true);
++        if (hero_pressure && init_mp("critical", (void *)&mp_event_crit))
++            ALOGE("hero_pressure: no critical pressure event");
++        ALOGI("hero_pressure %s", hero_pressure ? "on" : "off");
+     }
+ 
+     for (i = 0; i <= ADJTOSLOT(OOM_SCORE_ADJ_MAX); i++) {

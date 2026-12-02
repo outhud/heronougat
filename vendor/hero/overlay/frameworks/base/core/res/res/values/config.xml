@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art stage 12 (D92): the 3.5 mm jack is an input switch (htc-hero A2: microP GPIO 27 -> input "hero-headset",
+     SW_HEADPHONE_INSERT; leds_hero_microp.jack=1), not the legacy /sys/class/switch/h2w. -->
+<resources>
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+    <!-- hero-art stage 13b (D95): config_enableWallpaperService=false was tried and reverted: SystemUI's
+         LockscreenWallpaper needs IWallpaperManager (NullPointerException at boot, s13-b1). -->
+</resources>

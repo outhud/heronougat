@@ -1,0 +1,30 @@
+From 7f502b351f07b79b88956281027bdee14aedd2eb Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 17:20:09 +0000
+Subject: [PATCH] memtest: skip on the ARMv6 variant (Thumb-2/NEON bandwidth
+ kernels)
+
+HTC Hero ROM 2 (aosp_armv6/hero_headless, eng): the debug tool's assembly
+needs Thumb-2. ARMv7/arm64 builds are unchanged.
+
+---
+ tests/memtest/Android.mk | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/tests/memtest/Android.mk b/tests/memtest/Android.mk
+index 90d6d83..41bdbc6 100644
+--- a/tests/memtest/Android.mk
++++ b/tests/memtest/Android.mk
+@@ -1,5 +1,7 @@
+ # Copyright 2006 The Android Open Source Project
+ ifneq ($(filter $(TARGET_ARCH),arm arm64),)
++# memtest's bandwidth kernels are Thumb-2/NEON assembly: not for the ARMv6 (HTC Hero) variant
++ifneq ($(TARGET_ARCH)-$(TARGET_ARCH_VARIANT),arm-armv6)
+ 
+ LOCAL_PATH:= $(call my-dir)
+ 
+@@ -24,3 +26,4 @@ LOCAL_SANITIZE := never
+ 
+ include $(BUILD_EXECUTABLE)
+ endif
++endif

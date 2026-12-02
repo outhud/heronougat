@@ -1,0 +1,6 @@
+# HTC Hero stage 5/6: ext4 images on the SD card, attached by /hero-mount.sh
+# /data: noinit_itable (stage 6, D74): on a fresh userdata image ext4's lazy inode-table zeroing hit the
+# vfat loop (WRITE_ZEROES unsupported, plain-write fallback) while vold loaded from the same card: ~80 s
+# stall on every first boot (s6-b1, s6-b21).
+/dev/block/loop0   /system   ext4   ro,noatime                                 wait
+/dev/block/loop1   /data     ext4   noatime,nosuid,nodev,noauto_da_alloc,noinit_itable       wait

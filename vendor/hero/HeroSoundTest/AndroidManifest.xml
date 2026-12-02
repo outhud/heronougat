@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HeroSoundTest (hero-art D92): plays a 1 kHz tone (AudioTrack), a ringtone (MediaPlayer) and records from the mic
+     (AudioRecord), logging counts and levels only. Nothing recorded is stored. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.hero.soundtest">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="25" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application android:label="Sound test">
+        <activity android:name=".SoundTestActivity" android:exported="true" />
+    </application>
+</manifest>

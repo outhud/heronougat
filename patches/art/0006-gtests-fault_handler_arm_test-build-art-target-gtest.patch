@@ -1,0 +1,288 @@
+From 29a3536fe0b87ceadb6d08011b4bb6c2a42df854 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:07:28 +0000
+Subject: [PATCH 06/20] gtests: fault_handler_arm_test;
+ build-art-target-gtest-binaries
+
+fault_handler_arm_test (runtime gtest, built for every ISA, does work on ARM):
+- Decode: NullPointerHandler, StackOverflowHandler, SuspensionHandler and
+  FaultManager::GetMethodAndReturnPcAndSp on synthetic signal contexts, with
+  ARM encodings on the ARMv6 variant and Thumb-2 encodings otherwise;
+- RealFaultThroughSigchain (ARMv6): an ARM-state load from null in a fake
+  managed frame; the SIGSEGV goes through libsigchain and the FaultManager
+  (not generated code, so declined) to the test's handler, which checks the
+  decoded method / return pc / sp on the kernel's real context;
+- ImplicitChecksAreOn.
+
+build-art-target-gtest-binaries builds the target runtime gtest binaries and
+the dex files, test jars and libraries they read, without the core image
+(which needs a target compiler) and without adb (the test-art-target-* rules
+push to and run on a device). It is used to run the gtests under qemu-user.
+
+---
+ build/Android.gtest.mk                     |  16 ++
+ runtime/arch/arm/fault_handler_arm_test.cc | 221 +++++++++++++++++++++
+ 2 files changed, 237 insertions(+)
+ create mode 100644 runtime/arch/arm/fault_handler_arm_test.cc
+
+diff --git a/build/Android.gtest.mk b/build/Android.gtest.mk
+index 19af14d..7534991 100644
+--- a/build/Android.gtest.mk
++++ b/build/Android.gtest.mk
+@@ -184,6 +184,7 @@ RUNTIME_GTEST_COMMON_SRC_FILES := \
+   runtime/arch/instruction_set_features_test.cc \
+   runtime/arch/memcmp16_test.cc \
+   runtime/arch/stub_test.cc \
++  runtime/arch/arm/fault_handler_arm_test.cc \
+   runtime/arch/arm/instruction_set_features_arm_test.cc \
+   runtime/arch/arm64/instruction_set_features_arm64_test.cc \
+   runtime/arch/mips/instruction_set_features_mips_test.cc \
+@@ -670,6 +671,21 @@ endef  # define-art-gtest
+ ifeq ($(ART_BUILD_TARGET),true)
+   $(foreach file,$(RUNTIME_GTEST_TARGET_SRC_FILES), $(eval $(call define-art-gtest,target,$(file),,libbacktrace)))
+   $(foreach file,$(COMPILER_GTEST_TARGET_SRC_FILES), $(eval $(call define-art-gtest,target,$(file),art/compiler,libartd-compiler libbacktrace libnativeloader)))
++
++# Build the target runtime gtest binaries and the files they read at run time, but not the core
++# image (it needs a target compiler) and without adb (the test-art-target-* rules push to and
++# run on a device). The goal matches build-art%, so the test rules above are defined. Used to
++# run the gtests under qemu-user for the ARMv6 variant (and the stock build, for comparison).
++.PHONY: build-art-target-gtest-binaries
++build-art-target-gtest-binaries: \
++    $(foreach file,$(RUNTIME_GTEST_TARGET_SRC_FILES), \
++      $(ART_TARGET_NATIVETEST_OUT)/$(TARGET_ARCH)/$(notdir $(basename $(file)))) \
++    $(foreach dir,$(GTEST_DEX_DIRECTORIES),$(ART_TEST_TARGET_GTEST_$(dir)_DEX)) \
++    $(ART_TEST_TARGET_GTEST_MainStripped_DEX) \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libjavacore.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libopenjdkd.so \
++    $(TARGET_OUT_JAVA_LIBRARIES)/core-libart-testdex.jar \
++    $(TARGET_OUT_JAVA_LIBRARIES)/core-oj-testdex.jar
+ endif
+ ifeq ($(ART_BUILD_HOST),true)
+   $(foreach file,$(RUNTIME_GTEST_HOST_SRC_FILES), $(eval $(call define-art-gtest,host,$(file),,libbacktrace)))
+diff --git a/runtime/arch/arm/fault_handler_arm_test.cc b/runtime/arch/arm/fault_handler_arm_test.cc
+new file mode 100644
+index 0000000..1579f36
+--- /dev/null
++++ b/runtime/arch/arm/fault_handler_arm_test.cc
+@@ -0,0 +1,221 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// ARM fault handler (fault_handler_arm.cc) decoding, in Thumb-2 (stock) and in ARM state (the
++// ARMv6 variant, kArmUsesThumb2 == false). Without a compiler for the variant there is no
++// generated code to fault in, so the handlers are driven with synthetic signal contexts, and
++// GetMethodAndReturnPcAndSp is also checked on a real SIGSEGV delivered through libsigchain
++// and the FaultManager.
++
++#include <signal.h>
++#include <string.h>
++#include <sys/ucontext.h>
++
++#include "common_runtime_test.h"
++#include "entrypoints/quick/quick_entrypoints.h"
++#include "fault_handler.h"
++#include "globals.h"
++#include "runtime.h"
++#include "scoped_thread_state_change.h"
++#include "thread.h"
++
++
++#if defined(__arm__) && defined(ART_ARM_V6)
++// A fake managed frame: ArtMethod* at [sp], then a load that faults when r0 is null.
++// uint32_t art_test_arm_fault_load(const uint32_t* addr, void* fake_method)
++extern "C" uint32_t art_test_arm_fault_load(const uint32_t* addr, void* fake_method);
++extern "C" char art_test_arm_fault_pc[];
++__asm__(
++    ".text\n"
++    ".arm\n"
++    ".balign 4\n"
++    ".type art_test_arm_fault_load, %function\n"
++    "art_test_arm_fault_load:\n"
++    "  push {r4, lr}\n"
++    "  sub sp, sp, #8\n"
++    "  str r1, [sp]\n"
++    ".globl art_test_arm_fault_pc\n"
++    "art_test_arm_fault_pc:\n"
++    "  ldr r0, [r0]\n"
++    "  add sp, sp, #8\n"
++    "  pop {r4, pc}\n"
++    ".size art_test_arm_fault_load, .-art_test_arm_fault_load\n");
++#endif
++
++namespace art {
++
++class FaultHandlerArmTest : public CommonRuntimeTest {};
++
++#if defined(__arm__)
++static struct sigcontext* ContextOf(ucontext_t* uc) {
++  return reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
++}
++
++static constexpr uintptr_t kThumbBit = kArmUsesThumb2 ? 1 : 0;
++
++// The art_quick_* stubs are hidden in libart; read them from the thread's entrypoint table
++// (as StubTest::GetEntrypoint does).
++#define ENTRYPOINT(self, name) (*reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(self) + \
++    QUICK_ENTRYPOINT_OFFSET(sizeof(void*), name).Int32Value()))
++#endif
++
++TEST_F(FaultHandlerArmTest, ImplicitChecksAreOn) {
++  // Stage 2 turns implicit null and stack-overflow checks back on for the ARMv6 variant.
++  EXPECT_FALSE(Runtime::Current()->ExplicitStackOverflowChecks());
++}
++
++TEST_F(FaultHandlerArmTest, Decode) {
++#if defined(__arm__)
++  // Load instruction that faults: ARM `ldr r0, [r1, #8]` or Thumb `ldr r0, [r1, #8]`.
++  alignas(4) uint32_t arm_code[4] = { 0xe5910008, 0xe1a00000, 0xe1a00000, 0xe1a00000 };
++  alignas(4) uint16_t thumb_code[4] = { 0x6888, 0xbf00, 0xbf00, 0xbf00 };
++  uintptr_t pc = kArmUsesThumb2 ? reinterpret_cast<uintptr_t>(thumb_code)
++                                : reinterpret_cast<uintptr_t>(arm_code);
++  const uintptr_t insn_size = kArmUsesThumb2 ? 2 : 4;
++  siginfo_t info;
++  memset(&info, 0, sizeof(info));
++  ucontext_t uc;
++
++  // Null pointer: return to the throw stub with LR just after the load.
++  {
++    memset(&uc, 0, sizeof(uc));
++    ContextOf(&uc)->arm_pc = pc;
++    NullPointerHandler* h = new NullPointerHandler(&fault_manager);
++    EXPECT_TRUE(h->Action(SIGSEGV, &info, &uc));
++    EXPECT_EQ(ENTRYPOINT(Thread::Current(), pThrowNullPointer), ContextOf(&uc)->arm_pc);
++    EXPECT_EQ((pc + insn_size) | kThumbBit, ContextOf(&uc)->arm_lr);
++    fault_manager.RemoveHandler(h);
++    delete h;
++  }
++
++  // Method, return pc and sp of the faulting frame.
++  {
++    alignas(8) uintptr_t frame[4] = { 0x12345678, 0, 0, 0 };
++    memset(&uc, 0, sizeof(uc));
++    ContextOf(&uc)->arm_pc = pc;
++    ContextOf(&uc)->arm_sp = reinterpret_cast<uintptr_t>(frame);
++    ContextOf(&uc)->arm_r0 = 0x9abcdef0;
++    ContextOf(&uc)->fault_address = 0;
++    ArtMethod* method = nullptr;
++    uintptr_t return_pc = 0;
++    uintptr_t sp = 0;
++    fault_manager.GetMethodAndReturnPcAndSp(&info, &uc, &method, &return_pc, &sp);
++    EXPECT_EQ(reinterpret_cast<ArtMethod*>(0x12345678), method);
++    EXPECT_EQ((pc + insn_size) | kThumbBit, return_pc);
++    EXPECT_EQ(reinterpret_cast<uintptr_t>(frame), sp);
++    // On a stack overflow the method is in r0.
++    ContextOf(&uc)->fault_address =
++        reinterpret_cast<uintptr_t>(frame) - GetStackOverflowReservedBytes(kArm);
++    fault_manager.GetMethodAndReturnPcAndSp(&info, &uc, &method, &return_pc, &sp);
++    EXPECT_EQ(reinterpret_cast<ArtMethod*>(0x9abcdef0), method);
++  }
++
++  // Stack overflow: the fault address must be sp - reserved bytes.
++  {
++    StackOverflowHandler* h = new StackOverflowHandler(&fault_manager);
++    memset(&uc, 0, sizeof(uc));
++    ContextOf(&uc)->arm_pc = pc;
++    ContextOf(&uc)->arm_sp = 0x40100000;
++    ContextOf(&uc)->fault_address = 0x40100000 - GetStackOverflowReservedBytes(kArm) + 4;
++    EXPECT_FALSE(h->Action(SIGSEGV, &info, &uc));
++    ContextOf(&uc)->fault_address = 0x40100000 - GetStackOverflowReservedBytes(kArm);
++    EXPECT_TRUE(h->Action(SIGSEGV, &info, &uc));
++    EXPECT_EQ(ENTRYPOINT(Thread::Current(), pThrowStackOverflow), ContextOf(&uc)->arm_pc);
++    fault_manager.RemoveHandler(h);
++    delete h;
++  }
++
++  // Implicit suspend check: trigger load, up to 20 instructions, then ldr r0, [r0].
++  {
++    ScopedObjectAccess soa(Thread::Current());  // The handler removes the suspend trigger.
++    const uint32_t offset = Thread::ThreadSuspendTriggerOffset<4>().Int32Value();
++    alignas(4) uint32_t arm_seq[4] = { 0xe5990000 | offset, 0xe1a00000, 0xe5900000, 0xe1a00000 };
++    alignas(4) uint16_t thumb_seq[4] = { 0xf8d9, static_cast<uint16_t>(offset), 0x6800, 0xbf00 };
++    uintptr_t load = kArmUsesThumb2 ? reinterpret_cast<uintptr_t>(&thumb_seq[2])
++                                    : reinterpret_cast<uintptr_t>(&arm_seq[2]);
++    SuspensionHandler* h = new SuspensionHandler(&fault_manager);
++    memset(&uc, 0, sizeof(uc));
++    ContextOf(&uc)->arm_pc = load;
++    EXPECT_TRUE(h->Action(SIGSEGV, &info, &uc));
++    // art_quick_implicit_suspend is not in the entrypoint table: check that pc left the load.
++    EXPECT_NE(load, ContextOf(&uc)->arm_pc);
++    EXPECT_NE(0u, ContextOf(&uc)->arm_pc);
++    EXPECT_EQ(kArmUsesThumb2 ? load + 3 : load + 4, ContextOf(&uc)->arm_lr);
++    // The other state's encoding is not a suspend check.
++    memset(&uc, 0, sizeof(uc));
++    ContextOf(&uc)->arm_pc = kArmUsesThumb2 ? reinterpret_cast<uintptr_t>(&arm_seq[2])
++                                            : reinterpret_cast<uintptr_t>(&thumb_seq[2]);
++    EXPECT_FALSE(h->Action(SIGSEGV, &info, &uc));
++    // A load without the trigger load before it is not a suspend check either.
++    if (!kArmUsesThumb2) {
++      arm_seq[0] = 0xe1a00000;
++      ContextOf(&uc)->arm_pc = load;
++      EXPECT_FALSE(h->Action(SIGSEGV, &info, &uc));
++    }
++    fault_manager.RemoveHandler(h);
++    delete h;
++  }
++#else
++  LOG(INFO) << "Skipping ARM fault handler decoding on " << kRuntimeISA;
++#endif
++}
++
++#if defined(__arm__) && defined(ART_ARM_V6)
++static uintptr_t g_fault_pc;
++static uintptr_t g_fault_sp;
++static uintptr_t g_return_pc;
++static uintptr_t g_out_sp;
++static ArtMethod* g_method;
++static int g_faults;
++
++static void TestSegvHandler(int sig ATTRIBUTE_UNUSED, siginfo_t* info, void* context) {
++  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
++  struct sigcontext* sc = ContextOf(uc);
++  ++g_faults;
++  g_fault_pc = sc->arm_pc;
++  g_fault_sp = sc->arm_sp;
++  fault_manager.GetMethodAndReturnPcAndSp(info, context, &g_method, &g_return_pc, &g_out_sp);
++  sc->arm_r0 = 0x600dcafe;  // Result of the skipped load.
++  sc->arm_pc += 4;          // Skip the ARM-state load.
++}
++#endif
++
++TEST_F(FaultHandlerArmTest, RealFaultThroughSigchain) {
++#if defined(__arm__) && defined(ART_ARM_V6)
++  // ART's handler (via libsigchain) sees the fault first, finds that it is not generated code,
++  // and passes it on to this handler, which skips the load.
++  struct sigaction sa, old_sa;
++  memset(&sa, 0, sizeof(sa));
++  sa.sa_sigaction = TestSegvHandler;
++  sa.sa_flags = SA_SIGINFO;
++  ASSERT_EQ(0, sigaction(SIGSEGV, &sa, &old_sa));
++  void* fake_method = reinterpret_cast<void*>(0x0badf00d);
++  uint32_t value = 42;
++  EXPECT_EQ(42u, art_test_arm_fault_load(&value, fake_method));
++  EXPECT_EQ(0, g_faults);
++  EXPECT_EQ(0x600dcafeu, art_test_arm_fault_load(nullptr, fake_method));
++  ASSERT_EQ(0, sigaction(SIGSEGV, &old_sa, nullptr));
++  EXPECT_EQ(1, g_faults);
++  EXPECT_EQ(reinterpret_cast<uintptr_t>(art_test_arm_fault_pc), g_fault_pc);
++  EXPECT_EQ(reinterpret_cast<ArtMethod*>(fake_method), g_method);
++  EXPECT_EQ(g_fault_pc + 4, g_return_pc);  // ARM state: +4 and no Thumb bit.
++  EXPECT_EQ(g_fault_sp, g_out_sp);
++#else
++  LOG(INFO) << "Skipping the ARM-state real fault test on " << kRuntimeISA;
++#endif
++}
++
++}  // namespace art

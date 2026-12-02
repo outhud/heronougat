@@ -1,0 +1,68 @@
+From 2586da5acb8031713514e64a0cee1496746e952e Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:37:40 +0000
+Subject: [PATCH] RouteController: mainline FRA_UID_RANGE for UID routing rules
+ (Linux 4.10+)
+
+The Android-kernel-only FRA_UID_START/FRA_UID_END (18/19) are FRA_PAD/FRA_L3MDEV in mainline; the HTC
+Hero's 7.3 kernel rejected every UID rule and RouteController did not initialize. Same change as O.
+---
+ server/RouteController.cpp | 24 +++++++++++++-----------
+ 1 file changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/server/RouteController.cpp b/server/RouteController.cpp
+index fa39c89..9980ef0 100644
+--- a/server/RouteController.cpp
++++ b/server/RouteController.cpp
+@@ -77,11 +77,14 @@ const char* const ROUTE_TABLE_NAME_MAIN  = "main";
+ // upstream (yet?), so we can't just pick them up from kernel headers. When (if?) the changes make
+ // it upstream, we'll remove this and rely on the kernel header values. For now, add a static assert
+ // that will warn us if upstream has given these values some other meaning.
+-const uint16_t FRA_UID_START = 18;
+-const uint16_t FRA_UID_END   = 19;
+-static_assert(FRA_UID_START > FRA_MAX,
+-             "Android-specific FRA_UID_{START,END} values also assigned in Linux uapi. "
+-             "Check that these values match what the kernel does and then update this assertion.");
++// HTC Hero (7.3 kernel): UID routing went upstream in Linux 4.10 as one attribute, FRA_UID_RANGE (20), with a
++// {start, end} pair; the Android-kernel-only FRA_UID_START/END (18/19) are FRA_PAD/FRA_L3MDEV there, and the
++// kernel rejected every UID rule (EINVAL: "failed to initialize RouteController"). Same change as netd in O.
++const uint16_t FRA_UID_RANGE_MAINLINE = 20;
++struct hero_fib_rule_uid_range {
++    uint32_t start;
++    uint32_t end;
++};
+ 
+ const uint16_t NETLINK_REQUEST_FLAGS = NLM_F_REQUEST | NLM_F_ACK;
+ const uint16_t NETLINK_CREATE_REQUEST_FLAGS = NETLINK_REQUEST_FLAGS | NLM_F_CREATE | NLM_F_EXCL;
+@@ -117,8 +120,7 @@ rtattr FRATTR_PRIORITY  = { U16_RTA_LENGTH(sizeof(uint32_t)), FRA_PRIORITY };
+ rtattr FRATTR_TABLE     = { U16_RTA_LENGTH(sizeof(uint32_t)), FRA_TABLE };
+ rtattr FRATTR_FWMARK    = { U16_RTA_LENGTH(sizeof(uint32_t)), FRA_FWMARK };
+ rtattr FRATTR_FWMASK    = { U16_RTA_LENGTH(sizeof(uint32_t)), FRA_FWMASK };
+-rtattr FRATTR_UID_START = { U16_RTA_LENGTH(sizeof(uid_t)),    FRA_UID_START };
+-rtattr FRATTR_UID_END   = { U16_RTA_LENGTH(sizeof(uid_t)),    FRA_UID_END };
++rtattr FRATTR_UID_RANGE = { U16_RTA_LENGTH(sizeof(hero_fib_rule_uid_range)), FRA_UID_RANGE_MAINLINE };
+ 
+ rtattr RTATTR_TABLE     = { U16_RTA_LENGTH(sizeof(uint32_t)), RTA_TABLE };
+ rtattr RTATTR_OIF       = { U16_RTA_LENGTH(sizeof(uint32_t)), RTA_OIF };
+@@ -306,6 +308,8 @@ WARN_UNUSED_RESULT int modifyIpRule(uint16_t action, uint32_t priority, uint8_t
+         return -ENOTUNIQ;
+     }
+ 
++    hero_fib_rule_uid_range uidRange = { uidStart, uidEnd };
++
+     rtattr fraIifName = { U16_RTA_LENGTH(iifLength), FRA_IIFNAME };
+     rtattr fraOifName = { U16_RTA_LENGTH(oifLength), FRA_OIFNAME };
+ 
+@@ -320,10 +324,8 @@ WARN_UNUSED_RESULT int modifyIpRule(uint16_t action, uint32_t priority, uint8_t
+         { &fwmark,           mask ? sizeof(fwmark) : 0 },
+         { &FRATTR_FWMASK,    mask ? sizeof(FRATTR_FWMASK) : 0 },
+         { &mask,             mask ? sizeof(mask) : 0 },
+-        { &FRATTR_UID_START, isUidRule ? sizeof(FRATTR_UID_START) : 0 },
+-        { &uidStart,         isUidRule ? sizeof(uidStart) : 0 },
+-        { &FRATTR_UID_END,   isUidRule ? sizeof(FRATTR_UID_END) : 0 },
+-        { &uidEnd,           isUidRule ? sizeof(uidEnd) : 0 },
++        { &FRATTR_UID_RANGE, isUidRule ? sizeof(FRATTR_UID_RANGE) : 0 },
++        { &uidRange,         isUidRule ? sizeof(uidRange) : 0 },
+         { &fraIifName,       iif != IIF_NONE ? sizeof(fraIifName) : 0 },
+         { iifName,           iifLength },
+         { PADDING_BUFFER,    iifPadding },

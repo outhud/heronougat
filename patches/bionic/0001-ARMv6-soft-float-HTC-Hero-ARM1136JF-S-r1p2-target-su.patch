@@ -1,0 +1,109 @@
+From 0ac2d9082465e2ea120dba425dc42cb17bc4d9fc Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:15:04 +0000
+Subject: [PATCH 1/2] ARMv6 soft-float (HTC Hero, ARM1136JF-S r1p2) target
+ support
+
+---
+ libc/arch-arm/bionic/setjmp.S | 10 ++++++++++
+ libm/arm/fenv.c               | 24 ++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/libc/arch-arm/bionic/setjmp.S b/libc/arch-arm/bionic/setjmp.S
+index 91d158a..f275fd5 100644
+--- a/libc/arch-arm/bionic/setjmp.S
++++ b/libc/arch-arm/bionic/setjmp.S
+@@ -171,6 +171,7 @@ ENTRY(sigsetjmp)
+   str sp, [r1, #(9 * 4)]
+   m_unmangle_registers r2
+ 
++#if !defined(__SOFTFP__)
+   // Save floating-point registers.
+   add r1, r0, #(_JB_FLOAT_BASE * 4)
+   vstmia  r1, {d8-d15}
+@@ -178,6 +179,13 @@ ENTRY(sigsetjmp)
+   // Save floating-point state.
+   fmrx r1, fpscr
+   str r1, [r0, #(_JB_FLOAT_STATE * 4)]
++#else
++  // Soft-float (ARMv6 without VFP): no FP registers or FPSCR to save. The
++  // float-register slots are left as they are (the checksum covers whatever
++  // they hold); the FPSCR slot is cleared.
++  mov r1, #0
++  str r1, [r0, #(_JB_FLOAT_STATE * 4)]
++#endif
+ 
+ #if USE_CHECKSUM
+   // Calculate the checksum.
+@@ -224,6 +232,7 @@ ENTRY(siglongjmp)
+   .cfi_restore r1
+   .cfi_restore lr
+ 
++#if !defined(__SOFTFP__)
+   // Restore floating-point registers.
+   add r2, r0, #(_JB_FLOAT_BASE * 4)
+   vldmia r2, {d8-d15}
+@@ -231,6 +240,7 @@ ENTRY(siglongjmp)
+   // Restore floating-point state.
+   ldr r2, [r0, #(_JB_FLOAT_STATE * 4)]
+   fmxr fpscr, r2
++#endif
+ 
+   // Load the cookie.
+   ldr r3, [r0, #(_JB_SIGFLAG * 4)]
+diff --git a/libm/arm/fenv.c b/libm/arm/fenv.c
+index 2124730..a10ef8c 100644
+--- a/libm/arm/fenv.c
++++ b/libm/arm/fenv.c
+@@ -35,6 +35,23 @@
+ 
+ const fenv_t __fe_dfl_env = 0;
+ 
++#if defined(__SOFTFP__)
++/* No FPU (ARMv6 soft-float, e.g. ARM1136 without VFP). libgcc's soft-float
++ * always rounds to nearest and never raises or traps, so keep an emulated
++ * FPSCR for get/set round-trips and refuse what cannot be honoured
++ * (fesetround to anything but FE_TONEAREST, feenableexcept). */
++static fenv_t __soft_fpscr;
++
++int fegetenv(fenv_t* __envp) {
++  *__envp = __soft_fpscr;
++  return 0;
++}
++
++int fesetenv(const fenv_t* __envp) {
++  __soft_fpscr = *__envp;
++  return 0;
++}
++#else
+ int fegetenv(fenv_t* __envp) {
+   fenv_t _fpscr;
+   __asm__ __volatile__("vmrs %0,fpscr" : "=r" (_fpscr));
+@@ -47,6 +64,7 @@ int fesetenv(const fenv_t* __envp) {
+   __asm__ __volatile__("vmsr fpscr,%0" : :"ri" (_fpscr));
+   return 0;
+ }
++#endif
+ 
+ int feclearexcept(int __excepts) {
+   fexcept_t __fpscr;
+@@ -91,6 +109,9 @@ int fegetround(void) {
+ }
+ 
+ int fesetround(int __round) {
++#if defined(__SOFTFP__)
++  if (__round != FE_TONEAREST) return -1;
++#endif
+   fenv_t _fpscr;
+   fegetenv(&_fpscr);
+   _fpscr &= ~(0x3 << FPSCR_RMODE_SHIFT);
+@@ -117,6 +138,9 @@ int feupdateenv(const fenv_t* __envp) {
+ }
+ 
+ int feenableexcept(int __mask) {
++#if defined(__SOFTFP__)
++  if (__mask & FE_ALL_EXCEPT) return -1;
++#endif
+   fenv_t __old_fpscr, __new_fpscr;
+   fegetenv(&__old_fpscr);
+   __new_fpscr = __old_fpscr | (__mask & FE_ALL_EXCEPT) << FPSCR_ENABLE_SHIFT;

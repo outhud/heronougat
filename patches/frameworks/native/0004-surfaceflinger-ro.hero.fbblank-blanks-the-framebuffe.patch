@@ -1,0 +1,53 @@
+From f53216727ebdbb0d5067f85df0b3f5ab61fd62ca Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 11:57:16 +0000
+Subject: [PATCH 4/8] surfaceflinger: ro.hero.fbblank blanks the framebuffer
+ when there is no HWC
+
+Without a hardware composer, HWComposer::setPowerMode did nothing, so
+when Android turned the screen off (60 s timeout) the HTC Hero's panel
+kept showing the last frame with its backlight on (hero-art s6-b2). With
+ro.hero.fbblank=1, issue FBIOBLANK on /dev/graphics/fb0; the 7.3 DRM
+fbdev emulation turns it into CRTC off/on, which hero_mddi implements as
+panel sleep/wake (verified on hardware by the LTS port, L8 t5). Unset:
+no change.
+
+---
+ .../DisplayHardware/HWComposer_hwc1.cpp         | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+index ef41658..b232d1a 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
++++ b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+@@ -23,6 +23,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/types.h>
++#include <sys/ioctl.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <linux/fb.h>
+ 
+ #include <utils/Errors.h>
+ #include <utils/misc.h>
+@@ -817,6 +821,19 @@ status_t HWComposer::setPowerMode(int disp, int mode) {
+                     mode == HWC_POWER_MODE_OFF ? 1 : 0);
+         }
+     }
++    // ro.hero.fbblank (HTC Hero: no hardware composer, framebuffer HAL only): without a HWC nothing told
++    // the display to power down, so "screen off" left the panel lit with the last frame. Blank and unblank
++    // the primary framebuffer instead (DRM fbdev emulation: CRTC off/on, i.e. panel sleep and wake).
++    // Unset (every other device): no change.
++    if (!mHwc && disp == HWC_DISPLAY_PRIMARY && property_get_bool("ro.hero.fbblank", false)) {
++        int fd = open("/dev/graphics/fb0", O_RDWR | O_CLOEXEC);
++        if (fd >= 0) {
++            int b = mode == HWC_POWER_MODE_OFF ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK;
++            if (ioctl(fd, FBIOBLANK, b) < 0) ALOGW("FBIOBLANK %d failed: %s", b, strerror(errno));
++            else ALOGI("primary display %s (FBIOBLANK)", b == FB_BLANK_UNBLANK ? "unblanked" : "blanked");
++            close(fd);
++        }
++    }
+     return NO_ERROR;
+ }
+ 

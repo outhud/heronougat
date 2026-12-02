@@ -1,0 +1,785 @@
+From 76f149ab2424cb06cdc8d7a0b6544e2dc7a27136 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 18:40:05 +0000
+Subject: [PATCH 04/20] ARMv6: runtime assembly in ARM state, ARMv6, soft float
+
+asm_support_arm.S forced .arch armv7-a and .thumb over -march=armv6. For
+ART_ARM_V6 it now selects .arch armv6 / .arm, ENTRY is ARM state, the
+RUNTIME_CURRENT GOT literals use the ARM PC bias (+8), and macros cover what
+differs, expanding to the original instruction on ARMv7:
+- ART_CBZ/ART_CBNZ: cmp + beq/bne (no flags are live at any of the 34 sites;
+  GNU as macro names are case-insensitive, hence the prefix);
+- DMB_ISH: mcr p15, 0, rX, c7, c10, 5;
+- LDREX_OFF/STREX_OFF: ARM ldrex/strex take no offset (lock word at +4);
+- BLX_SYM: bl in ARM state. 'blx <symbol>' always switches to Thumb and the
+  linker left it unconverted for ARM targets (artQuickToInterpreterBridge
+  was entered in Thumb state).
+
+quick_entrypoints_arm.S: no vpush/vpop of s0-s31 in the callee-save frames,
+no s0-s15 load or d0 result store in the invoke stub and OSR stub, no vldm in
+the long jump, no vmov d0 returns, core-register fpr_res in the
+instrumentation exit, two ldr for the r12/r3 ldrd, fmod/d2l/f2l/l2f as tail
+calls. The sdiv probe returns 0 (no ARMv6 core has sdiv).
+
+The ARMv7 objects disassemble identically to android-7.1.2_r39
+(stage1/asm-v7-identity.sh in the hero-art repo).
+
+---
+ runtime/arch/arm/asm_support_arm.S            |  76 ++++++-
+ .../instruction_set_features_assembly_tests.S |   6 +
+ runtime/arch/arm/jni_entrypoints_arm.S        |   4 +-
+ runtime/arch/arm/quick_entrypoints_arm.S      | 191 +++++++++++++-----
+ 4 files changed, 219 insertions(+), 58 deletions(-)
+
+diff --git a/runtime/arch/arm/asm_support_arm.S b/runtime/arch/arm/asm_support_arm.S
+index 44c7649..649aa94 100644
+--- a/runtime/arch/arm/asm_support_arm.S
++++ b/runtime/arch/arm/asm_support_arm.S
+@@ -27,8 +27,72 @@
+ #define rSELF r9
+ 
+ .syntax unified
++#if defined(ART_ARM_V6)
++// ARMv6 soft-float variant (HTC Hero, ARM1136JF-S r1p2): ARM state only. No Thumb-2, no ARMv7
++// instructions, no VFP (the assembler rejects VFP: -mfloat-abi=soft and no .fpu here). The v6K
++// exclusives (ldrexd etc.) are not needed by these files, so plain armv6 is enough.
++.arch armv6
++.arm
++#else
+ .arch armv7-a
+ .thumb
++#endif
++
++// Instructions that differ between Thumb-2/ARMv7 and ARM-state ARMv6. On ARMv7 the macros expand
++// to exactly the original instruction.
++#if defined(ART_ARM_V6)
++// cbz/cbnz do not exist in ARM state (GNU as macro names are case-insensitive, hence ART_). NOTE: the replacement clobbers the flags.
++.macro ART_CBZ reg, label
++    cmp \reg, #0
++    beq \label
++.endm
++.macro ART_CBNZ reg, label
++    cmp \reg, #0
++    bne \label
++.endm
++// ARMv6 data memory barrier: CP15 c7, c10, 5 with an SBZ register (set to 0 here).
++.macro DMB_ISH rScratch
++    mov \rScratch, #0
++    mcr p15, 0, \rScratch, c7, c10, 5
++.endm
++// ARM-state ldrex/strex have no offset field: form the address in rAddr first.
++.macro LDREX_OFF rt, rn, offset, rAddr
++    add \rAddr, \rn, #\offset
++    ldrex \rt, [\rAddr]
++.endm
++.macro STREX_OFF rd, rt, rn, offset, rAddr
++    add \rAddr, \rn, #\offset
++    strex \rd, \rt, [\rAddr]
++.endm
++// Direct call to a C/C++ function. `blx <symbol>` always switches to Thumb state, and the
++// 7.1 linker does not rewrite it to `bl` for an ARM-state target, so use `bl` in ARM state.
++.macro BLX_SYM sym
++    bl \sym
++.endm
++// ARM state reads the PC 8 bytes ahead.
++#define ART_ARM_PC_BIAS 8
++#else
++.macro ART_CBZ reg, label
++    cbz \reg, \label
++.endm
++.macro ART_CBNZ reg, label
++    cbnz \reg, \label
++.endm
++.macro DMB_ISH rScratch
++    dmb ish
++.endm
++.macro LDREX_OFF rt, rn, offset, rAddr
++    ldrex \rt, [\rn, #\offset]
++.endm
++.macro STREX_OFF rd, rt, rn, offset, rAddr
++    strex \rd, \rt, [\rn, #\offset]
++.endm
++.macro BLX_SYM sym
++    blx \sym
++.endm
++// Thumb state reads the PC 4 bytes ahead.
++#define ART_ARM_PC_BIAS 4
++#endif
+ 
+ // Macro to generate the value of Runtime::Current into rDest clobbering rTemp. As it uses labels
+ // then the labels need to be unique. We bind these to the function name in the ENTRY macros.
+@@ -80,9 +144,13 @@
+     .endm
+ .endm
+ 
+-// A thumb2 style ENTRY.
++// A thumb2 style ENTRY (ARM state on the ARMv6 variant).
+ .macro ENTRY name
++#if defined(ART_ARM_V6)
++    DEF_ENTRY .arm, \name
++#else
+     DEF_ENTRY .thumb_func, \name
++#endif
+ .endm
+ 
+ // A ARM style ENTRY.
+@@ -95,19 +163,19 @@
+      // Generate offsets of GOT and Runtime::instance_ used in RUNTIME_CURRENT.
+      .if .Lruntime_current1_used
+          .Lgot_\name\()_1:
+-             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_1+4)
++             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_1+ART_ARM_PC_BIAS)
+          .Lruntime_instance_\name\()_1:
+              .word   _ZN3art7Runtime9instance_E(GOT)
+      .endif
+      .if .Lruntime_current2_used
+          .Lgot_\name\()_2:
+-             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_2+4)
++             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_2+ART_ARM_PC_BIAS)
+          .Lruntime_instance_\name\()_2:
+              .word   _ZN3art7Runtime9instance_E(GOT)
+     .endif
+      .if .Lruntime_current3_used
+          .Lgot_\name\()_3:
+-             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_3+4)
++             .word   _GLOBAL_OFFSET_TABLE_-(.Lload_got_\name\()_3+ART_ARM_PC_BIAS)
+          .Lruntime_instance_\name\()_3:
+              .word   _ZN3art7Runtime9instance_E(GOT)
+     .endif
+diff --git a/runtime/arch/arm/instruction_set_features_assembly_tests.S b/runtime/arch/arm/instruction_set_features_assembly_tests.S
+index c1086df..75be3fb 100644
+--- a/runtime/arch/arm/instruction_set_features_assembly_tests.S
++++ b/runtime/arch/arm/instruction_set_features_assembly_tests.S
+@@ -24,6 +24,11 @@
+ // register to 0 and move the pc forward by 4 bytes (to skip
+ // the invalid instruction).
+ ENTRY artCheckForArmSdivInstruction
++#if defined(ART_ARM_V6)
++  // No ARMv6 core has sdiv; don't probe (an ARM-state probe would be a gate violation).
++  mov r0, #0
++  bx lr
++#else
+   mov r1,#1
+   // depending on the architecture, the assembler will not allow an
+   // sdiv instruction, so we will have to output the bytes directly.
+@@ -35,4 +40,5 @@ ENTRY artCheckForArmSdivInstruction
+   // It will have 0 otherwise (set by the signal handler)
+   // the value is just returned from this function.
+   bx lr
++#endif
+ END artCheckForArmSdivInstruction
+diff --git a/runtime/arch/arm/jni_entrypoints_arm.S b/runtime/arch/arm/jni_entrypoints_arm.S
+index 0e00f34..18ac913 100644
+--- a/runtime/arch/arm/jni_entrypoints_arm.S
++++ b/runtime/arch/arm/jni_entrypoints_arm.S
+@@ -30,11 +30,11 @@ ENTRY art_jni_dlsym_lookup_stub
+     .cfi_rel_offset lr, 16
+     sub    sp, #12                        @ pad stack pointer to align frame
+     .cfi_adjust_cfa_offset 12
+-    blx    artFindNativeMethod
++    BLX_SYM    artFindNativeMethod
+     mov    r12, r0                        @ save result in r12
+     add    sp, #12                        @ restore stack pointer
+     .cfi_adjust_cfa_offset -12
+-    cbz    r0, 1f                         @ is method code null?
++    ART_CBZ    r0, 1f                         @ is method code null?
+     pop    {r0, r1, r2, r3, lr}           @ restore regs
+     .cfi_adjust_cfa_offset -20
+     .cfi_restore r0
+diff --git a/runtime/arch/arm/quick_entrypoints_arm.S b/runtime/arch/arm/quick_entrypoints_arm.S
+index fa8c8f9..edafca7 100644
+--- a/runtime/arch/arm/quick_entrypoints_arm.S
++++ b/runtime/arch/arm/quick_entrypoints_arm.S
+@@ -46,8 +46,10 @@
+      */
+ .macro SETUP_SAVE_ALL_CALLEE_SAVE_FRAME rTemp1, rTemp2
+     SPILL_ALL_CALLEE_SAVE_GPRS                    @ 9 words (36 bytes) of callee saves.
++#if !defined(ART_ARM_V6)
+     vpush {s16-s31}                               @ 16 words (64 bytes) of floats.
+     .cfi_adjust_cfa_offset 64
++#endif
+     sub sp, #12                                   @ 3 words of space, bottom word will hold Method*
+     .cfi_adjust_cfa_offset 12
+     RUNTIME_CURRENT1 \rTemp1, \rTemp2             @ Load Runtime::Current into rTemp1.
+@@ -56,9 +58,15 @@
+     str sp, [r9, #THREAD_TOP_QUICK_FRAME_OFFSET]  @ Place sp in Thread::Current()->top_quick_frame.
+ 
+      // Ugly compile-time check, but we only have the preprocessor.
++#if defined(ART_ARM_V6)
++#if (FRAME_SIZE_SAVE_ALL_CALLEE_SAVE != 36 + 12)
++#error "SAVE_ALL_CALLEE_SAVE_FRAME(ARM) size not as expected."
++#endif
++#else
+ #if (FRAME_SIZE_SAVE_ALL_CALLEE_SAVE != 36 + 64 + 12)
+ #error "SAVE_ALL_CALLEE_SAVE_FRAME(ARM) size not as expected."
+ #endif
++#endif
+ .endm
+ 
+     /*
+@@ -154,14 +162,22 @@
+     .cfi_rel_offset r10, 28
+     .cfi_rel_offset r11, 32
+     .cfi_rel_offset lr, 36
++#if !defined(ART_ARM_V6)
+     vpush {s0-s15}                     @ 16 words of float args.
+     .cfi_adjust_cfa_offset 64
++#endif
+     sub sp, #8                         @ 2 words of space, bottom word will hold Method*
+     .cfi_adjust_cfa_offset 8
+     // Ugly compile-time check, but we only have the preprocessor.
++#if defined(ART_ARM_V6)
++#if (FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE != 40 + 8)
++#error "REFS_AND_ARGS_CALLEE_SAVE_FRAME(ARM) size not as expected."
++#endif
++#else
+ #if (FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE != 40 + 64 + 8)
+ #error "REFS_AND_ARGS_CALLEE_SAVE_FRAME(ARM) size not as expected."
+ #endif
++#endif
+ .endm
+ 
+ .macro SETUP_REFS_AND_ARGS_CALLEE_SAVE_FRAME rTemp1, rTemp2
+@@ -182,8 +198,10 @@
+ .macro RESTORE_REFS_AND_ARGS_CALLEE_SAVE_FRAME
+     add  sp, #8                      @ rewind sp
+     .cfi_adjust_cfa_offset -8
++#if !defined(ART_ARM_V6)
+     vpop {s0-s15}
+     .cfi_adjust_cfa_offset -64
++#endif
+     pop {r1-r3, r5-r8, r10-r11, lr}  @ 10 words of callee saves
+     .cfi_restore r1
+     .cfi_restore r2
+@@ -199,13 +217,13 @@
+ .endm
+ 
+ .macro RETURN_IF_RESULT_IS_ZERO
+-    cbnz   r0, 1f              @ result non-zero branch over
++    ART_CBNZ   r0, 1f              @ result non-zero branch over
+     bx     lr                  @ return
+ 1:
+ .endm
+ 
+ .macro RETURN_IF_RESULT_IS_NON_ZERO
+-    cbz    r0, 1f              @ result zero branch over
++    ART_CBZ    r0, 1f              @ result zero branch over
+     bx     lr                  @ return
+ 1:
+ .endm
+@@ -251,7 +269,7 @@ END \c_name
+ 
+ .macro  RETURN_OR_DELIVER_PENDING_EXCEPTION_REG reg
+     ldr \reg, [r9, #THREAD_EXCEPTION_OFFSET]   // Get exception field.
+-    cbnz \reg, 1f
++    ART_CBNZ \reg, 1f
+     bx lr
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -366,7 +384,7 @@ ONE_ARG_RUNTIME_EXCEPTION art_quick_throw_no_such_method, artThrowNoSuchMethodFr
+     bl     \cxx_name                      @ (method_idx, this, Thread*, SP)
+     mov    r12, r1                        @ save Method*->code_
+     RESTORE_REFS_AND_ARGS_CALLEE_SAVE_FRAME
+-    cbz    r0, 1f                         @ did we find the target? if not go to exception delivery
++    ART_CBZ    r0, 1f                         @ did we find the target? if not go to exception delivery
+     bx     r12                            @ tail call to target
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -430,8 +448,10 @@ ENTRY art_quick_invoke_stub_internal
+     mov    ip, #0                          @ set ip to 0
+     str    ip, [sp]                        @ store null for method* at bottom of frame
+ 
++#if !defined(ART_ARM_V6)
+     ldr    ip, [r11, #48]                  @ load fp register argument array pointer
+     vldm   ip, {s0-s15}                    @ copy s0 - s15
++#endif
+ 
+     ldr    ip, [r11, #44]                  @ load core register argument array pointer
+     mov    r0, r4                          @ restore method*
+@@ -448,12 +468,17 @@ ENTRY art_quick_invoke_stub_internal
+     mov    sp, r11                         @ restore the stack pointer
+     .cfi_def_cfa_register sp
+ 
++#if defined(ART_ARM_V6)
++    ldr    r9, [sp, #36]                   @ load the result pointer
++    strd   r0, [r9]                        @ soft float: every result is in r0/r1
++#else
+     ldr    r4, [sp, #40]                   @ load result_is_float
+     ldr    r9, [sp, #36]                   @ load the result pointer
+     cmp    r4, #0
+     ite    eq
+     strdeq r0, [r9]                        @ store r0/r1 into result pointer
+     vstrne d0, [r9]                        @ store s0-s1/d0 into result pointer
++#endif
+ 
+     pop    {r4, r5, r6, r7, r8, r9, r10, r11, pc}               @ restore spill regs
+ END art_quick_invoke_stub_internal
+@@ -490,6 +515,9 @@ ENTRY art_quick_osr_stub
+     bl     .Losr_entry                     @ Call the method
+     ldr    r10, [sp, #8]                   @ Restore JValue* result
+     ldr    sp, [sp, #4]                    @ Restore saved stack pointer
++#if defined(ART_ARM_V6)
++    strd r0, [r10]                         @ Soft float: store r0/r1 into result pointer
++#else
+     ldr    r4, [sp, #36]                   @ load shorty
+     ldrb   r4, [r4, #0]                    @ load return type
+     cmp    r4, #68                         @ Test if result type char == 'D'.
+@@ -501,6 +529,7 @@ ENTRY art_quick_osr_stub
+ .Losr_fp_result:
+     vstr d0, [r10]                         @ Store s0-s1/d0 into result pointer
+ .Losr_exit:
++#endif
+     pop    {r4, r5, r6, r7, r8, r9, r10, r11, pc}
+ .Losr_entry:
+     sub r10, r10, #4
+@@ -512,7 +541,9 @@ END art_quick_osr_stub
+      * On entry r0 is uint32_t* gprs_ and r1 is uint32_t* fprs_
+      */
+ ARM_ENTRY art_quick_do_long_jump
++#if !defined(ART_ARM_V6)
+     vldm r1, {s0-s31}     @ load all fprs from argument fprs_
++#endif
+     ldr  r2, [r0, #60]    @ r2 = r15 (PC from gprs_ 60=4*15)
+     ldr  r14, [r0, #56]   @ (LR from gprs_ 56=4*14)
+     add  r0, r0, #12      @ increment r0 to skip gprs_[0..2] 12=4*3
+@@ -534,34 +565,34 @@ TWO_ARG_REF_DOWNCALL art_quick_handle_fill_data, artHandleFillArrayDataFromCode,
+      */
+     .extern artLockObjectFromCode
+ ENTRY art_quick_lock_object
+-    cbz    r0, .Lslow_lock
++    ART_CBZ    r0, .Lslow_lock
+ .Lretry_lock:
+     ldr    r2, [r9, #THREAD_ID_OFFSET]
+-    ldrex  r1, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]
++    LDREX_OFF  r1, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip
+     mov    r3, r1
+     and    r3, #LOCK_WORD_READ_BARRIER_STATE_MASK_TOGGLED  @ zero the read barrier bits
+-    cbnz   r3, .Lnot_unlocked         @ already thin locked
++    ART_CBNZ   r3, .Lnot_unlocked         @ already thin locked
+     @ unlocked case - r1: original lock word that's zero except for the read barrier bits.
+     orr    r2, r1, r2                 @ r2 holds thread id with count of 0 with preserved read barrier bits
+-    strex  r3, r2, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]
+-    cbnz   r3, .Llock_strex_fail      @ store failed, retry
+-    dmb    ish                        @ full (LoadLoad|LoadStore) memory barrier
++    STREX_OFF  r3, r2, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip
++    ART_CBNZ   r3, .Llock_strex_fail      @ store failed, retry
++    DMB_ISH r3                        @ full (LoadLoad|LoadStore) memory barrier
+     bx lr
+ .Lnot_unlocked:  @ r1: original lock word, r2: thread_id with count of 0 and zero read barrier bits
+     lsr    r3, r1, LOCK_WORD_STATE_SHIFT
+-    cbnz   r3, .Lslow_lock            @ if either of the top two bits are set, go slow path
++    ART_CBNZ   r3, .Lslow_lock            @ if either of the top two bits are set, go slow path
+     eor    r2, r1, r2                 @ lock_word.ThreadId() ^ self->ThreadId()
+     uxth   r2, r2                     @ zero top 16 bits
+-    cbnz   r2, .Lslow_lock            @ lock word and self thread id's match -> recursive lock
++    ART_CBNZ   r2, .Lslow_lock            @ lock word and self thread id's match -> recursive lock
+                                       @ else contention, go to slow path
+     mov    r3, r1                     @ copy the lock word to check count overflow.
+     and    r3, #LOCK_WORD_READ_BARRIER_STATE_MASK_TOGGLED  @ zero the read barrier bits.
+     add    r2, r3, #LOCK_WORD_THIN_LOCK_COUNT_ONE  @ increment count in lock word placing in r2 to check overflow
+     lsr    r3, r2, LOCK_WORD_READ_BARRIER_STATE_SHIFT  @ if either of the upper two bits (28-29) are set, we overflowed.
+-    cbnz   r3, .Lslow_lock            @ if we overflow the count go slow path
++    ART_CBNZ   r3, .Lslow_lock            @ if we overflow the count go slow path
+     add    r2, r1, #LOCK_WORD_THIN_LOCK_COUNT_ONE  @ increment count for real
+-    strex  r3, r2, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET] @ strex necessary for read barrier bits
+-    cbnz   r3, .Llock_strex_fail      @ strex failed, retry
++    STREX_OFF  r3, r2, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip @ strex necessary for read barrier bits
++    ART_CBNZ   r3, .Llock_strex_fail      @ strex failed, retry
+     bx lr
+ .Llock_strex_fail:
+     b      .Lretry_lock               @ retry
+@@ -589,21 +620,21 @@ END art_quick_lock_object_no_inline
+      */
+     .extern artUnlockObjectFromCode
+ ENTRY art_quick_unlock_object
+-    cbz    r0, .Lslow_unlock
++    ART_CBZ    r0, .Lslow_unlock
+ .Lretry_unlock:
+ #ifndef USE_READ_BARRIER
+     ldr    r1, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]
+ #else
+-    ldrex  r1, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]  @ Need to use atomic instructions for read barrier
++    LDREX_OFF  r1, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip  @ Need to use atomic instructions for read barrier
+ #endif
+     lsr    r2, r1, #LOCK_WORD_STATE_SHIFT
+-    cbnz   r2, .Lslow_unlock          @ if either of the top two bits are set, go slow path
++    ART_CBNZ   r2, .Lslow_unlock          @ if either of the top two bits are set, go slow path
+     ldr    r2, [r9, #THREAD_ID_OFFSET]
+     mov    r3, r1                     @ copy lock word to check thread id equality
+     and    r3, #LOCK_WORD_READ_BARRIER_STATE_MASK_TOGGLED  @ zero the read barrier bits
+     eor    r3, r3, r2                 @ lock_word.ThreadId() ^ self->ThreadId()
+     uxth   r3, r3                     @ zero top 16 bits
+-    cbnz   r3, .Lslow_unlock          @ do lock word and self thread id's match?
++    ART_CBNZ   r3, .Lslow_unlock          @ do lock word and self thread id's match?
+     mov    r3, r1                     @ copy lock word to detect transition to unlocked
+     and    r3, #LOCK_WORD_READ_BARRIER_STATE_MASK_TOGGLED  @ zero the read barrier bits
+     cmp    r3, #LOCK_WORD_THIN_LOCK_COUNT_ONE
+@@ -611,12 +642,12 @@ ENTRY art_quick_unlock_object
+     @ transition to unlocked
+     mov    r3, r1
+     and    r3, #LOCK_WORD_READ_BARRIER_STATE_MASK  @ r3: zero except for the preserved read barrier bits
+-    dmb    ish                        @ full (LoadStore|StoreStore) memory barrier
++    DMB_ISH r2                        @ full (LoadStore|StoreStore) memory barrier
+ #ifndef USE_READ_BARRIER
+     str    r3, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]
+ #else
+-    strex  r2, r3, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]  @ strex necessary for read barrier bits
+-    cbnz   r2, .Lunlock_strex_fail    @ store failed, retry
++    STREX_OFF  r2, r3, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip  @ strex necessary for read barrier bits
++    ART_CBNZ   r2, .Lunlock_strex_fail    @ store failed, retry
+ #endif
+     bx     lr
+ .Lrecursive_thin_unlock:  @ r1: original lock word
+@@ -624,8 +655,8 @@ ENTRY art_quick_unlock_object
+ #ifndef USE_READ_BARRIER
+     str    r1, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]
+ #else
+-    strex  r2, r1, [r0, #MIRROR_OBJECT_LOCK_WORD_OFFSET]  @ strex necessary for read barrier bits
+-    cbnz   r2, .Lunlock_strex_fail    @ store failed, retry
++    STREX_OFF  r2, r1, r0, MIRROR_OBJECT_LOCK_WORD_OFFSET, ip  @ strex necessary for read barrier bits
++    ART_CBNZ   r2, .Lunlock_strex_fail    @ store failed, retry
+ #endif
+     bx     lr
+ .Lunlock_strex_fail:
+@@ -664,7 +695,7 @@ ENTRY art_quick_check_cast
+     sub sp, #4
+     .cfi_adjust_cfa_offset 4
+     bl artIsAssignableFromCode
+-    cbz    r0, .Lthrow_class_cast_exception
++    ART_CBZ    r0, .Lthrow_class_cast_exception
+     add sp, #4
+     .cfi_adjust_cfa_offset -4
+     pop {r0-r1, pc}
+@@ -767,7 +798,7 @@ ENTRY art_quick_aput_obj
+     tst r2, r2
+     beq .Ldo_aput_null
+ #else
+-    cbz r2, .Ldo_aput_null
++    ART_CBZ r2, .Ldo_aput_null
+ #endif  // USE_READ_BARRIER
+     READ_BARRIER r3, r0, MIRROR_OBJECT_CLASS_OFFSET
+     READ_BARRIER ip, r2, MIRROR_OBJECT_CLASS_OFFSET
+@@ -796,7 +827,7 @@ ENTRY art_quick_aput_obj
+     mov r1, ip
+     mov r0, r3
+     bl artIsAssignableFromCode
+-    cbz r0, .Lthrow_array_store_exception
++    ART_CBZ r0, .Lthrow_array_store_exception
+     pop {r0-r2, lr}
+     .cfi_restore r0
+     .cfi_restore r1
+@@ -896,7 +927,7 @@ ENTRY art_quick_get64_static
+     bl     artGet64StaticFromCode        @ (uint32_t field_idx, const Method* referrer, Thread*)
+     ldr    r2, [r9, #THREAD_EXCEPTION_OFFSET]  @ load Thread::Current()->exception_
+     RESTORE_REFS_ONLY_CALLEE_SAVE_FRAME
+-    cbnz   r2, 1f                        @ success if no exception pending
++    ART_CBNZ   r2, 1f                        @ success if no exception pending
+     bx     lr                            @ return on success
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -922,7 +953,7 @@ ENTRY art_quick_get64_instance
+     bl     artGet64InstanceFromCode      @ (field_idx, Object*, referrer, Thread*)
+     ldr    r2, [r9, #THREAD_EXCEPTION_OFFSET]  @ load Thread::Current()->exception_
+     RESTORE_REFS_ONLY_CALLEE_SAVE_FRAME
+-    cbnz   r2, 1f                        @ success if no exception pending
++    ART_CBNZ   r2, 1f                        @ success if no exception pending
+     bx     lr                            @ return on success
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -999,7 +1030,7 @@ ENTRY art_quick_alloc_object_rosalloc
+     ldr    r2, [r1, #ART_METHOD_DEX_CACHE_TYPES_OFFSET_32]    // Load dex cache resolved types array
+                                                               // Load the class (r2)
+     ldr    r2, [r2, r0, lsl #COMPRESSED_REFERENCE_SIZE_SHIFT]
+-    cbz    r2, .Lart_quick_alloc_object_rosalloc_slow_path    // Check null class
++    ART_CBZ    r2, .Lart_quick_alloc_object_rosalloc_slow_path    // Check null class
+                                                               // Check class status.
+     ldr    r3, [r2, #MIRROR_CLASS_STATUS_OFFSET]
+     cmp    r3, #MIRROR_CLASS_STATUS_INITIALIZED
+@@ -1046,7 +1077,7 @@ ENTRY art_quick_alloc_object_rosalloc
+                                                               // Load the free list head (r3). This
+                                                               // will be the return val.
+     ldr    r3, [r12, #(ROSALLOC_RUN_FREE_LIST_OFFSET + ROSALLOC_RUN_FREE_LIST_HEAD_OFFSET)]
+-    cbz    r3, .Lart_quick_alloc_object_rosalloc_slow_path
++    ART_CBZ    r3, .Lart_quick_alloc_object_rosalloc_slow_path
+     // "Point of no slow path". Won't go to the slow path from here on. OK to clobber r0 and r1.
+     ldr    r1, [r3, #ROSALLOC_SLOT_NEXT_OFFSET]               // Load the next pointer of the head
+                                                               // and update the list head with the
+@@ -1072,7 +1103,7 @@ ENTRY art_quick_alloc_object_rosalloc
+                                                               // allocation since Heap::VisitObjects
+                                                               // relies on seeing the class pointer.
+                                                               // b/28790624
+-    dmb    ish
++    DMB_ISH r1
+                                                               // Push the new object onto the thread
+                                                               // local allocation stack and
+                                                               // increment the thread local
+@@ -1104,7 +1135,7 @@ END art_quick_alloc_object_rosalloc
+ // r0: type_idx/return value, r1: ArtMethod*, r2: class, r9: Thread::Current, r3, r12: free.
+ // Need to preserve r0 and r1 to the slow path.
+ .macro ALLOC_OBJECT_TLAB_FAST_PATH slowPathLabel
+-    cbz    r2, \slowPathLabel                                 // Check null class
++    ART_CBZ    r2, \slowPathLabel                                 // Check null class
+                                                               // Check class status.
+     ldr    r3, [r2, #MIRROR_CLASS_STATUS_OFFSET]
+     cmp    r3, #MIRROR_CLASS_STATUS_INITIALIZED
+@@ -1130,7 +1161,12 @@ END art_quick_alloc_object_rosalloc
+ #if !((THREAD_LOCAL_POS_OFFSET + 4 == THREAD_LOCAL_END_OFFSET) && (THREAD_LOCAL_POS_OFFSET % 8 == 0))
+ #error "Thread::thread_local_pos/end must be consecutive and are 8 byte aligned for performance"
+ #endif
++#if defined(ART_ARM_V6)
++    ldr    r12, [r9, #THREAD_LOCAL_POS_OFFSET]                // ARM-state ldrd needs an even/odd
++    ldr    r3, [r9, #THREAD_LOCAL_END_OFFSET]                 // pair, and r12/r3 is not one.
++#else
+     ldrd   r12, r3, [r9, #THREAD_LOCAL_POS_OFFSET]
++#endif
+     sub    r12, r3, r12                                       // Compute the remaining buf size.
+     ldr    r3, [r2, #MIRROR_CLASS_OBJECT_SIZE_OFFSET]         // Load the object size (r3).
+     cmp    r3, r12                                            // Check if it fits. OK to do this
+@@ -1159,7 +1195,7 @@ END art_quick_alloc_object_rosalloc
+                                                               // Alternatively we could use "ishst"
+                                                               // if we use load-acquire for the
+                                                               // class status load.)
+-    dmb    ish
++    DMB_ISH r1
+     bx     lr
+ .endm
+ 
+@@ -1198,7 +1234,7 @@ ENTRY art_quick_alloc_object_region_tlab
+     ldr    r2, [r2, r0, lsl #COMPRESSED_REFERENCE_SIZE_SHIFT]
+                                                               // Read barrier for class load.
+     ldr    r3, [r9, #THREAD_IS_GC_MARKING_OFFSET]
+-    cbnz   r3, .Lart_quick_alloc_object_region_tlab_class_load_read_barrier_slow_path
++    ART_CBNZ   r3, .Lart_quick_alloc_object_region_tlab_class_load_read_barrier_slow_path
+ .Lart_quick_alloc_object_region_tlab_class_load_read_barrier_slow_path_exit:
+     ALLOC_OBJECT_TLAB_FAST_PATH .Lart_quick_alloc_object_region_tlab_slow_path
+ .Lart_quick_alloc_object_region_tlab_class_load_read_barrier_slow_path:
+@@ -1227,7 +1263,7 @@ ENTRY art_quick_test_suspend
+ #ifdef ARM_R4_SUSPEND_FLAG
+     ldrh   r0, [rSELF, #THREAD_FLAGS_OFFSET]
+     mov    rSUSPEND, #SUSPEND_CHECK_INTERVAL  @ reset rSUSPEND to SUSPEND_CHECK_INTERVAL
+-    cbnz   r0, 1f                             @ check Thread::Current()->suspend_count_ == 0
++    ART_CBNZ   r0, 1f                             @ check Thread::Current()->suspend_count_ == 0
+     bx     lr                                 @ return if suspend_count_ == 0
+ 1:
+ #endif
+@@ -1255,14 +1291,16 @@ ENTRY art_quick_proxy_invoke_handler
+     SETUP_REFS_AND_ARGS_CALLEE_SAVE_FRAME_WITH_METHOD_IN_R0
+     mov     r2, r9                 @ pass Thread::Current
+     mov     r3, sp                 @ pass SP
+-    blx     artQuickProxyInvokeHandler  @ (Method* proxy method, receiver, Thread*, SP)
++    BLX_SYM     artQuickProxyInvokeHandler  @ (Method* proxy method, receiver, Thread*, SP)
+     ldr     r2, [r9, #THREAD_EXCEPTION_OFFSET]  @ load Thread::Current()->exception_
+     // Tear down the callee-save frame. Skip arg registers.
+     add     sp, #(FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE - FRAME_SIZE_REFS_ONLY_CALLEE_SAVE)
+     .cfi_adjust_cfa_offset -(FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE - FRAME_SIZE_REFS_ONLY_CALLEE_SAVE)
+     RESTORE_REFS_ONLY_CALLEE_SAVE_FRAME
+-    cbnz    r2, 1f                 @ success if no exception is pending
++    ART_CBNZ    r2, 1f                 @ success if no exception is pending
++#if !defined(ART_ARM_V6)
+     vmov    d0, r0, r1             @ store into fpr, for when it's a fpr return...
++#endif
+     bx      lr                     @ return on success
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -1286,7 +1324,7 @@ ENTRY art_quick_imt_conflict_trampoline
+     // Branch if found. Benchmarks have shown doing a branch here is better.
+     beq .Limt_table_found
+     // If the entry is null, the interface method is not in the ImtConflictTable.
+-    cbz r4, .Lconflict_trampoline
++    ART_CBZ r4, .Lconflict_trampoline
+     // Iterate over the entries of the ImtConflictTable.
+     ldr r4, [r0, #(2 * __SIZEOF_POINTER__)]!
+     b .Limt_table_iterate
+@@ -1306,8 +1344,8 @@ ENTRY art_quick_resolution_trampoline
+     SETUP_REFS_AND_ARGS_CALLEE_SAVE_FRAME r2, r3
+     mov     r2, r9                 @ pass Thread::Current
+     mov     r3, sp                 @ pass SP
+-    blx     artQuickResolutionTrampoline  @ (Method* called, receiver, Thread*, SP)
+-    cbz     r0, 1f                 @ is code pointer null? goto exception
++    BLX_SYM     artQuickResolutionTrampoline  @ (Method* called, receiver, Thread*, SP)
++    ART_CBZ     r0, 1f                 @ is code pointer null? goto exception
+     mov     r12, r0
+     ldr  r0, [sp, #0]              @ load resolved method in r0
+     RESTORE_REFS_AND_ARGS_CALLEE_SAVE_FRAME
+@@ -1338,7 +1376,7 @@ ENTRY art_quick_generic_jni_trampoline
+ 
+     mov r0, rSELF   // Thread*
+     mov r1, r10
+-    blx artQuickGenericJniTrampoline  // (Thread*, sp)
++    BLX_SYM artQuickGenericJniTrampoline  // (Thread*, sp)
+ 
+     // The C call will have registered the complete save-frame on success.
+     // The result of the call is:
+@@ -1346,7 +1384,7 @@ ENTRY art_quick_generic_jni_trampoline
+     // r1: pointer to the bottom of the used area of the alloca, can restore stack till there.
+ 
+     // Check for error = 0.
+-    cbz r0, .Lexception_in_native
++    ART_CBZ r0, .Lexception_in_native
+ 
+     // Release part of the alloca.
+     mov sp, r1
+@@ -1374,14 +1412,14 @@ ENTRY art_quick_generic_jni_trampoline
+     mov r2, r0
+     mov r0, r11
+ 
+-    blx artQuickGenericJniEndTrampoline
++    BLX_SYM artQuickGenericJniEndTrampoline
+ 
+     // Restore self pointer.
+     mov r9, r11
+ 
+     // Pending exceptions possible.
+     ldr r2, [r9, #THREAD_EXCEPTION_OFFSET]  @ load Thread::Current()->exception_
+-    cbnz r2, .Lexception_in_native
++    ART_CBNZ r2, .Lexception_in_native
+ 
+     // Tear down the alloca.
+     mov sp, r10
+@@ -1392,8 +1430,10 @@ ENTRY art_quick_generic_jni_trampoline
+     .cfi_adjust_cfa_offset -(FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE-FRAME_SIZE_REFS_ONLY_CALLEE_SAVE)
+     RESTORE_REFS_ONLY_CALLEE_SAVE_FRAME
+ 
++#if !defined(ART_ARM_V6)
+     // store into fpr, for when it's a fpr return...
+     vmov d0, r0, r1
++#endif
+     bx lr      // ret
+     // Undo the unwinding information from above since it doesn't apply below.
+     .cfi_def_cfa_register r10
+@@ -1411,14 +1451,16 @@ ENTRY art_quick_to_interpreter_bridge
+     SETUP_REFS_AND_ARGS_CALLEE_SAVE_FRAME r1, r2
+     mov     r1, r9                 @ pass Thread::Current
+     mov     r2, sp                 @ pass SP
+-    blx     artQuickToInterpreterBridge    @ (Method* method, Thread*, SP)
++    BLX_SYM     artQuickToInterpreterBridge    @ (Method* method, Thread*, SP)
+     ldr     r2, [r9, #THREAD_EXCEPTION_OFFSET]  @ load Thread::Current()->exception_
+     // Tear down the callee-save frame. Skip arg registers.
+     add     sp, #(FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE - FRAME_SIZE_REFS_ONLY_CALLEE_SAVE)
+     .cfi_adjust_cfa_offset -(FRAME_SIZE_REFS_AND_ARGS_CALLEE_SAVE - FRAME_SIZE_REFS_ONLY_CALLEE_SAVE)
+     RESTORE_REFS_ONLY_CALLEE_SAVE_FRAME
+-    cbnz    r2, 1f                 @ success if no exception is pending
++    ART_CBNZ    r2, 1f                 @ success if no exception is pending
++#if !defined(ART_ARM_V6)
+     vmov    d0, r0, r1             @ store into fpr, for when it's a fpr return...
++#endif
+     bx      lr                     @ return on success
+ 1:
+     DELIVER_PENDING_EXCEPTION
+@@ -1436,7 +1478,7 @@ ENTRY art_quick_instrumentation_entry
+     str   r0, [sp, #4]
+     mov   r2, r9         @ pass Thread::Current
+     mov   r3, lr         @ pass LR
+-    blx   artInstrumentationMethodEntryFromCode  @ (Method*, Object*, Thread*, LR)
++    BLX_SYM   artInstrumentationMethodEntryFromCode  @ (Method*, Object*, Thread*, LR)
+     mov   r12, r0        @ r12 holds reference to code
+     ldr   r0, [sp, #4]   @ restore r0
+     RESTORE_REFS_AND_ARGS_CALLEE_SAVE_FRAME
+@@ -1452,23 +1494,36 @@ art_quick_instrumentation_exit:
+     .cfi_adjust_cfa_offset 8
+     .cfi_rel_offset r0, 0
+     .cfi_rel_offset r1, 4
++#if defined(ART_ARM_V6)
++    sub   sp, #8         @ keep the hard-float layout: 8 bytes where d0 would be saved
++    .cfi_adjust_cfa_offset 8
++    sub   sp, #8         @ space for return value argument. Note: AAPCS stack alignment is 8B, no
++                         @ need to align by 16.
++    .cfi_adjust_cfa_offset 8
++    strd  r0, [sp]       @ soft float: fpr_res is the core result r0/r1
++#else
+     vpush {d0}           @ save fp return value
+     .cfi_adjust_cfa_offset 8
+     sub   sp, #8         @ space for return value argument. Note: AAPCS stack alignment is 8B, no
+                          @ need to align by 16.
+     .cfi_adjust_cfa_offset 8
+     vstr  d0, [sp]       @ d0 -> [sp] for fpr_res
++#endif
+     mov   r2, r0         @ pass return value as gpr_res
+     mov   r3, r1
+     mov   r0, r9         @ pass Thread::Current
+     mov   r1, r12        @ pass SP
+-    blx   artInstrumentationMethodExitFromCode  @ (Thread*, SP, gpr_res, fpr_res)
++    BLX_SYM   artInstrumentationMethodExitFromCode  @ (Thread*, SP, gpr_res, fpr_res)
+     add   sp, #8
+     .cfi_adjust_cfa_offset -8
+ 
+     mov   r2, r0         @ link register saved by instrumentation
+     mov   lr, r1         @ r1 is holding link register if we're to bounce to deoptimize
++#if defined(ART_ARM_V6)
++    add   sp, #8         @ no fp return value to restore
++#else
+     vpop  {d0}           @ restore fp return value
++#endif
+     .cfi_adjust_cfa_offset -8
+     pop   {r0, r1}       @ restore return value
+     .cfi_adjust_cfa_offset -8
+@@ -1487,7 +1542,7 @@ END art_quick_instrumentation_entry
+ ENTRY art_quick_deoptimize
+     SETUP_SAVE_ALL_CALLEE_SAVE_FRAME r0, r1
+     mov    r0, r9         @ Set up args.
+-    blx    artDeoptimize  @ artDeoptimize(Thread*)
++    BLX_SYM    artDeoptimize  @ artDeoptimize(Thread*)
+ END art_quick_deoptimize
+ 
+     /*
+@@ -1498,7 +1553,7 @@ END art_quick_deoptimize
+ ENTRY art_quick_deoptimize_from_compiled_code
+     SETUP_SAVE_ALL_CALLEE_SAVE_FRAME r0, r1
+     mov    r0, r9                         @ Set up args.
+-    blx    artDeoptimizeFromCompiledCode  @ artDeoptimizeFromCompiledCode(Thread*)
++    BLX_SYM    artDeoptimizeFromCompiledCode  @ artDeoptimizeFromCompiledCode(Thread*)
+ END art_quick_deoptimize_from_compiled_code
+ 
+     /*
+@@ -1720,7 +1775,7 @@ END art_quick_indexof
+ ENTRY art_quick_string_compareto
+     mov    r2, r0         @ this to r2, opening up r0 for return value
+     sub    r0, r2, r1     @ Same?
+-    cbnz   r0,1f
++    ART_CBNZ   r0,1f
+     bx     lr
+ 1:                        @ Same strings, return.
+ 
+@@ -1844,6 +1899,37 @@ ENTRY art_quick_string_compareto
+ END art_quick_string_compareto
+ 
+     /* Assembly routines used to handle ABI differences. */
++#if defined(ART_ARM_V6)
++    /*
++     * Soft float: the managed ABI already is the C ABI for float/double, so these are tail
++     * calls. entrypoints_init_arm.cc installs the C functions directly; the symbols stay so
++     * that every build exports the same entrypoints.
++     */
++    .extern fmod
++ENTRY art_quick_fmod
++    b     fmod
++END art_quick_fmod
++
++    .extern fmodf
++ENTRY art_quick_fmodf
++    b     fmodf
++END art_quick_fmodf
++
++    .extern art_d2l
++ENTRY art_quick_d2l
++    b     art_d2l
++END art_quick_d2l
++
++    .extern art_f2l
++ENTRY art_quick_f2l
++    b     art_f2l
++END art_quick_f2l
++
++    .extern art_l2f
++ENTRY art_quick_l2f
++    b     art_l2f
++END art_quick_l2f
++#else
+ 
+     /* double fmod(double a, double b) */
+     .extern fmod
+@@ -1906,3 +1992,4 @@ ENTRY art_quick_l2f
+     .cfi_adjust_cfa_offset -4
+     pop   {pc}
+ END art_quick_l2f
++#endif  // ART_ARM_V6

@@ -1,0 +1,66 @@
+From aa73ef65800f1cc2cb74b80286fdd04b5b58a9b5 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 09:57:38 +0000
+Subject: [PATCH 19/20] ARMv6: pad each boot image to SHMLBA (16 KB) so it maps
+ at its address
+
+Found on the Hero (ARM1136JF-S r1p2, 3.4 kernel): the caches are VIPT
+aliasing, so arch/arm/mm/mmap.c colour-aligns the address hint of every
+file mapping to SHMLBA (4 pages). boot-core-libart.art, boot-okhttp.art and
+boot-bouncycastle.art started on 4 KB boundaries, were mapped one page too
+high ("mapped at 0x70168000 instead of 0x70167000") and the runtime fell
+back to imageless running. QEMU user mode does not colour-align, so the PC
+checks passed.
+
+Under ART_ARM_V6, ImageInfo::CreateImageSections rounds the image end to
+kImageBeginAlignment (16 KB); the padding is inside each image, so the
+images stay contiguous (Heap requires no gap up to the non-moving space).
+Stock builds keep kImageBeginAlignment == kPageSize and the unpadded end.
+
+---
+ compiler/image_writer.cc | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/compiler/image_writer.cc b/compiler/image_writer.cc
+index 2d6c4da..d90722f 100644
+--- a/compiler/image_writer.cc
++++ b/compiler/image_writer.cc
+@@ -75,6 +75,16 @@ namespace art {
+ // Separate objects into multiple bins to optimize dirty memory use.
+ static constexpr bool kBinObjects = true;
+ 
++// Where each image of a multi-image boot image starts. On ARMv6 (ARM1136) the caches are VIPT
++// aliasing, so the kernel colour-aligns the address hint of every file mapping to SHMLBA
++// (4 pages; arch/arm/mm/mmap.c COLOUR_ALIGN). An image that does not start on an SHMLBA boundary
++// is then mapped one to three pages too high and the runtime falls back to imageless running.
++#if defined(ART_ARM_V6)
++static constexpr size_t kImageBeginAlignment = 4 * kPageSize;
++#else
++static constexpr size_t kImageBeginAlignment = kPageSize;
++#endif
++
+ // Return true if an object is already in an image space.
+ bool ImageWriter::IsInBootImage(const void* obj) const {
+   gc::Heap* const heap = Runtime::Current()->GetHeap();
+@@ -1529,7 +1539,8 @@ void ImageWriter::CalculateNewObjectOffsets() {
+     image_info.image_begin_ = global_image_begin_ + image_offset;
+     image_info.image_offset_ = image_offset;
+     ImageSection unused_sections[ImageHeader::kSectionCount];
+-    image_info.image_size_ = RoundUp(image_info.CreateImageSections(unused_sections), kPageSize);
++    image_info.image_size_ =
++        RoundUp(image_info.CreateImageSections(unused_sections), kImageBeginAlignment);
+     // There should be no gaps until the next image.
+     image_offset += image_info.image_size_;
+   }
+@@ -1608,6 +1619,11 @@ size_t ImageWriter::ImageInfo::CreateImageSections(ImageSection* out_sections) c
+   ImageSection* class_table_section = &out_sections[ImageHeader::kSectionClassTable];
+   *class_table_section = ImageSection(cur_pos, class_table_bytes_);
+   cur_pos = class_table_section->End();
++#if defined(ART_ARM_V6)
++  // Pad the image to kImageBeginAlignment, so that the next image starts colour-aligned and the
++  // images still map without gaps (Heap requires no gap up to the non-moving space).
++  cur_pos = RoundUp(cur_pos, kImageBeginAlignment);
++#endif
+   // Image end goes right before the start of the image bitmap.
+   return cur_pos;
+ }

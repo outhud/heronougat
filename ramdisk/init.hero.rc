@@ -1,0 +1,163 @@
+# HTC Hero ROM 2, stage 5 (headless Android 7.1 on the 7.3 LTS kernel). Imported by /init.rc as
+# /init.${ro.hardware}.rc (androidboot.hardware=hero).
+
+on early-init
+    # ARMv6 (stage 10, D90): ldm/stm/ldrd at an unaligned address fault even where single loads do not; ARMv7-tuned
+    # AOSP code relies on NEON copies that tolerate it (libgui Sensor::flatten killed system_server, s10-z1). 2 = the
+    # kernel fixes such user accesses up instead of SIGBUS; /proc/cpu/alignment counts them (checked in the hooks).
+    write /proc/cpu/alignment 2
+    # ART: the boot image in /system/framework/arm is built on the PC for its base address (stage 4);
+    # there is no patchoat run on the phone.
+    setprop dalvik.vm.extra-opts -Xnorelocate
+
+on init
+    # adb before anything that could fail: adbd lives in the ramdisk; the 7.3 kernel's gadget is the
+    # legacy /dev/android_adb (no configfs/functionfs).
+    setprop sys.usb.configfs 0
+    setprop sys.usb.config adb
+    start adbd
+
+on fs
+    # /system and /data are ext4 images on the SD card (vfat): attach them to loop devices (hero-mount, a small static
+    # binary since RELEASE.md K3: stage6/tools/hero-mount), then let
+    # mount_all mount them (it also imports /system/etc/init/*.rc). The explicit seclabel: init refuses to
+    # exec a rootfs-labelled binary that has no domain transition.
+    exec u:r:su:s0 root root -- /sbin/hero-mount
+    mount_all /fstab.hero
+
+on post-fs
+    # The minimal system image may lack framework keymaps; provide the validated RAM payload.
+    exec u:r:su:s0 root root -- /sbin/busybox sh /hero-input.sh
+
+on post-fs-data
+    # HeroNougat's boot logo on the display until SurfaceFlinger starts (release/splash.py; owner 2026-12-02)
+    exec u:r:su:s0 root root -- /sbin/busybox sh /hero-splash.sh
+    # Release (RELEASE.md): HTC's vendor files from the user's own stock copies on the SD card (<dir>/vendor-raw),
+    # converted into /data/hero-vendor and bind-mounted over /system's placeholders; a no-op on development images.
+    exec u:r:su:s0 root root -- /system/bin/hero-vendor
+    # On-phone dexopt (installd -> dex2oat): the board's TARGET_CPU_VARIANT is "generic" (build.prop), which
+    # gives ARM features that do not match this ARMv6 build; and dex2oat must use the boot image at its base
+    # address like every runtime here (s5-boot11: "Unable to relocate image", every dexopt failed).
+    setprop dalvik.vm.isa.arm.variant arm1136jf-s
+    setprop dalvik.vm.isa.arm.features default
+    setprop dalvik.vm.dex2oat-flags "--runtime-arg -Xnorelocate"
+    # Compile apps and framework jars on the phone with interpret-only (verify, no code): full AOT at
+    # 100-600 ms per method on this CPU kept first boot in dexopt for hours (s5-boot13). The JIT compiles
+    # what is hot. The boot classpath is compiled on the PC (stage 4 image).
+    setprop pm.dexopt.first-boot interpret-only
+    setprop pm.dexopt.boot interpret-only
+    setprop pm.dexopt.install interpret-only
+    setprop pm.dexopt.nsys-library interpret-only
+    setprop pm.dexopt.shared-apk interpret-only
+    setprop pm.dexopt.forced-dexopt interpret-only
+    setprop pm.dexopt.core-app interpret-only
+    setprop pm.dexopt.bg-dexopt interpret-only
+    setprop dalvik.vm.systemservercompilerfilter interpret-only
+    # zram swap and reclaim (stage 7b, D85; hero-zram.sh): 128 MB LZ4, Multi-Gen LRU, page-cluster 0. Against
+    # ROM 1's 64 MB lzo-rle with the classic LRU and page-cluster 3, with 10 apps cached: kswapd CPU 128 -> 49 s,
+    # major faults 117k -> 66k, file refaults 537k -> 182k, round-3 median launch 4.4 -> 3.2 s (s7b-c0 vs c2).
+    # default.prop ro.hero.zram_mb / zram_comp / lru_gen / page_cluster override each one (the old values:
+    # 64 lzo-rle 0 3; needs the stage 6 kernel with mem.fragment for lz4 and lru_gen).
+    exec u:r:su:s0 root root -- /sbin/busybox sh /hero-zram.sh ${ro.hero.zram_mb:-128} ${ro.hero.zram_comp:-lz4} ${ro.hero.lru_gen:-1} ${ro.hero.page_cluster:-0}
+
+on boot
+    # Settings > About > Baseband version reads gsm.version.baseband, which a RIL would set; this product has
+    # none. HBOOT passes the radio version on the kernel command line (androidboot.baseband=, ro.boot.baseband).
+    setprop gsm.version.baseband ${ro.boot.baseband:-unknown}
+    # Stage 10 (D90): sensors HAL sysfs knobs owned by system (hero-sensors.sh)
+    exec u:r:su:s0 root root -- /sbin/busybox sh /hero-sensors.sh
+    # GPS HAL: /dev/oncrpc links to the router's nodes (hero-gps.sh; D90)
+    exec u:r:su:s0 root root -- /sbin/busybox sh /hero-gps.sh
+    # what boot reached, for the logs (the kernel log is recovered by the collector after a restart)
+    # Stage 12 (D92): HTC's acoustic table (/system/etc/firmware/msm7k_acoustic.bin) into the modem; the card's own
+    # request at bring-up comes before /system is mounted. Without it the mic gives only DC (htc-hero 12c).
+    write /sys/module/msm7k_audio/parameters/acoustic_reload 1
+    # Stage 12 (D92): no proactive memory compaction (7.x default 20). On this 225 MB phone with zram kcompactd took
+    # 5-14 % CPU in the background, and the ringtone advanced 2.2 s in 10 s with it, 5.3 s without (s12-a7).
+    write /proc/sys/vm/compaction_proactiveness 0
+    # Stage 13 (D94): lights.hero writes the backlight and the microP LEDs as system
+    chown system system /sys/class/backlight/lcd-backlight/brightness
+    chown system system /sys/class/leds/button-backlight/brightness
+    chown system system /sys/class/leds/jogball-backlight/brightness
+    chown system system /sys/class/leds/green/brightness
+    chown system system /sys/class/leds/amber/brightness
+    write /dev/kmsg "hero: on boot"
+
+# D95 (stage 13b): background process limit (ActivityManager.setProcessLimit, binder transaction 51 in 7.1; the
+# Developer options "Background process limit" setting, which does not persist across boots)
+on property:sys.boot_completed=1 && property:ro.hero.bg_procs=2
+    exec u:r:su:s0 system system -- /system/bin/service call activity 51 i32 2
+
+# D96 (stage 13b): opt-in overclock (make-boot.sh OC=<kHz>, kernel 0005). The rows are in the table only with
+# hero_acpu.oc_khz on the cmdline and usable only after oc_allow=1 (the cpufreq verify hook clamps to 528000 before)
+on boot && property:ro.hero.oc_max=*
+    write /sys/module/hero_acpu/parameters/oc_allow 1
+    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq ${ro.hero.oc_max}
+    write /dev/kmsg "hero: overclock allowed up to ${ro.hero.oc_max} kHz"
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "hero: sys.boot_completed=1"
+
+# Once Android's display server runs, take the kernel console off the framebuffer: fbcon redraws its text
+# over SurfaceFlinger's frames with every kernel message (s5-boot12: the photo showed the console, not the
+# home screen). Until then the boot log stays on the panel.
+on property:init.svc.zygote=running
+    write /sys/class/vtconsole/vtcon1/bind 0
+
+# Stage 6 (D49, D65): services marked disabled by make-images.sh (camera, DRM, media, perfprofd). Not
+# needed by this product's home screen; started once the boot has completed only with
+# ro.hero.mediaservices=1. With them running, scrolling ran into page-cache thrashing (s6-b15: 1,300-1,700
+# file refaults/s, zram swap-out 300-450 pages/s).
+on property:sys.boot_completed=1 && property:ro.hero.mediaservices=1
+    start cameraserver
+
+# Stage 15 (camera, CAMERA.md): the camera service alone (camera.hero HAL), without the rest of the media set
+on property:sys.boot_completed=1 && property:ro.hero.camera=1
+    start cameraserver
+    start drm
+    start mediadrm
+    start mediacodec
+    start mediaextractor
+    start media
+    start perfprofd
+
+# Stage 12 (D92): sound needs the media services (MediaPlayer for ringtones and notifications, SoundPool's decoder for
+# the UI clicks): media, mediaextractor and mediacodec start after the boot unless ro.hero.audioservices=0. Camera, DRM
+# and perfprofd stay with ro.hero.mediaservices (D69).
+on property:sys.boot_completed=1 && property:ro.hero.audioservices=1
+    start mediaextractor
+    start mediacodec
+    start media
+
+# Stage 6 (D65): A/B knob for reclaim balance (anon to zram vs. file cache): ro.hero.swappiness=N
+on property:ro.hero.swappiness=*
+    write /proc/sys/vm/swappiness ${ro.hero.swappiness}
+
+# Stage 9 (D89): Wi-Fi. wl1251 is built into the kernel (wlan0 exists from boot; its firmware loads at the first
+# "ip link up", firmware_class.path on the cmdline). The framework (WifiStateMachine via libhardware_legacy)
+# starts this service by name; the nl80211 driver, no P2P.
+service wpa_supplicant /system/bin/wpa_supplicant \
+    -iwlan0 -Dnl80211 -c/data/misc/wifi/wpa_supplicant.conf \
+    -O/data/misc/wifi/sockets \
+    -e/data/misc/wifi/entropy.bin -g@android:wpa_wlan0
+    class main
+    socket wpa_wlan0 dgram 660 wifi wifi
+    disabled
+    oneshot
+
+# hero-art stage 11 (D91): the radio daemon (AOSP rild + reference-ril on /dev/smd0, see the board's system.prop).
+# Same as hardware/ril/rild/rild.rc (this ramdisk file is parsed first, so this definition wins) but started from a
+# property: default.prop sets hero.ril.autostart=1; a test boot can append hero.ril.autostart=0 (not read-only, so
+# the last line wins) and start rild later with `setprop hero.ril.autostart 1`, e.g. after turning on airplane mode
+# so the first boot with a new SIM only reads the SIM and never registers on the network.
+service ril-daemon /system/bin/rild
+    class main
+    socket rild stream 660 root radio
+    socket sap_uim_socket1 stream 660 bluetooth bluetooth
+    socket rild-debug stream 660 radio system
+    user root
+    group radio cache inet misc audio log readproc wakelock
+    disabled
+
+on property:hero.ril.autostart=1
+    start ril-daemon

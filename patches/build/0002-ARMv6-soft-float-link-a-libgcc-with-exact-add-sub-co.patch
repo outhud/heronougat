@@ -1,0 +1,78 @@
+From dedd8fc9f3fd89e4ff5a2d42a3bc6dea888ab495 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 16:44:09 +0000
+Subject: [PATCH 02/23] ARMv6 soft-float: link a libgcc with exact add/sub
+ (compiler-rt)
+
+The prebuilt GCC 4.9 (20150123) libgcc __aeabi_{d,f}{add,sub} are wrong
+for subnormal results; ARMv7 never uses them (VFP), ARMv6 soft-float uses
+them for every FP operation. For armv6, TARGET_LIBGCC points to
+obj/hero_libgcc/libgcc.a: the prebuilt minus _arm_addsub{df,sf}3.o plus
+compiler-rt's add/sub/f2d/int->FP builtins (libcompiler_rt-softfp).
+compiler-rt's div is not exact for subnormals, so mul/div stay with libgcc.
+Links now depend on the libgcc file.
+
+---
+ core/combo/TARGET_linux-arm.mk  | 7 +++++++
+ core/combo/arch/arm/armv6.mk    | 2 ++
+ core/executable_internal.mk     | 2 ++
+ core/shared_library_internal.mk | 2 ++
+ 4 files changed, 13 insertions(+)
+
+diff --git a/core/combo/TARGET_linux-arm.mk b/core/combo/TARGET_linux-arm.mk
+index e740a94..7c697b7 100644
+--- a/core/combo/TARGET_linux-arm.mk
++++ b/core/combo/TARGET_linux-arm.mk
+@@ -170,6 +170,13 @@ ifneq ($(wildcard $($(combo_2nd_arch_prefix)TARGET_CC)),)
+ # into account.
+ $(combo_2nd_arch_prefix)TARGET_LIBGCC := $(shell $($(combo_2nd_arch_prefix)TARGET_CC) \
+         $($(combo_2nd_arch_prefix)TARGET_GLOBAL_CFLAGS) -print-libgcc-file-name)
++# ARMv6 soft-float: use a libgcc whose add/sub/int->FP helpers come from
++# compiler-rt (the prebuilt's are wrong for subnormals). Built by
++# external/compiler-rt/Android.mk.
++ifeq ($(ARCH_ARM_SOFTFP_LIBGCC_FIX),true)
++$(combo_2nd_arch_prefix)TARGET_LIBGCC_PREBUILT := $($(combo_2nd_arch_prefix)TARGET_LIBGCC)
++$(combo_2nd_arch_prefix)TARGET_LIBGCC := $($(combo_2nd_arch_prefix)TARGET_OUT_INTERMEDIATES)/hero_libgcc/libgcc.a
++endif
+ $(combo_2nd_arch_prefix)TARGET_LIBATOMIC := $(shell $($(combo_2nd_arch_prefix)TARGET_CC) \
+         $($(combo_2nd_arch_prefix)TARGET_GLOBAL_CFLAGS) -print-file-name=libatomic.a)
+ $(combo_2nd_arch_prefix)TARGET_LIBGCOV := $(shell $($(combo_2nd_arch_prefix)TARGET_CC) \
+diff --git a/core/combo/arch/arm/armv6.mk b/core/combo/arch/arm/armv6.mk
+index 281765e..fad7d9e 100644
+--- a/core/combo/arch/arm/armv6.mk
++++ b/core/combo/arch/arm/armv6.mk
+@@ -8,6 +8,8 @@ ARCH_ARM_HAVE_VFP               := false
+ # Read by TARGET_linux-arm.mk: build "thumb" modules as ARM. Thumb-1 is legal on
+ # ARMv6 but clang 3.8 lowers every atomic there to libatomic IFUNC calls.
+ ARCH_ARM_FORCE_ARM_MODE         := true
++# Read by TARGET_linux-arm.mk: link a libgcc with exact soft-float add/sub.
++ARCH_ARM_SOFTFP_LIBGCC_FIX      := true
+ 
+ arch_variant_cflags := \
+     -march=armv6 \
+diff --git a/core/executable_internal.mk b/core/executable_internal.mk
+index febea98..a9b5587 100644
+--- a/core/executable_internal.mk
++++ b/core/executable_internal.mk
+@@ -65,6 +65,8 @@ endif
+ $(linked_module): PRIVATE_TARGET_GLOBAL_LD_DIRS := $(my_target_global_ld_dirs)
+ $(linked_module): PRIVATE_TARGET_GLOBAL_LDFLAGS := $(my_target_global_ldflags)
+ $(linked_module): PRIVATE_TARGET_LIBGCC := $(my_target_libgcc)
++# libgcc may be generated (armv6: obj/hero_libgcc/libgcc.a), so depend on it.
++$(linked_module): $(my_target_libgcc)
+ $(linked_module): PRIVATE_TARGET_LIBATOMIC := $(my_target_libatomic)
+ $(linked_module): PRIVATE_TARGET_CRTBEGIN_DYNAMIC_O := $(my_target_crtbegin_dynamic_o)
+ $(linked_module): PRIVATE_TARGET_CRTBEGIN_STATIC_O := $(my_target_crtbegin_static_o)
+diff --git a/core/shared_library_internal.mk b/core/shared_library_internal.mk
+index b9a5e3e..6be79b6 100644
+--- a/core/shared_library_internal.mk
++++ b/core/shared_library_internal.mk
+@@ -67,6 +67,8 @@ endif
+ $(linked_module): PRIVATE_TARGET_GLOBAL_LD_DIRS := $(my_target_global_ld_dirs)
+ $(linked_module): PRIVATE_TARGET_GLOBAL_LDFLAGS := $(my_target_global_ldflags)
+ $(linked_module): PRIVATE_TARGET_LIBGCC := $(my_target_libgcc)
++# libgcc may be generated (armv6: obj/hero_libgcc/libgcc.a), so depend on it.
++$(linked_module): $(my_target_libgcc)
+ $(linked_module): PRIVATE_TARGET_LIBATOMIC := $(my_target_libatomic)
+ $(linked_module): PRIVATE_TARGET_CRTBEGIN_SO_O := $(my_target_crtbegin_so_o)
+ $(linked_module): PRIVATE_TARGET_CRTEND_SO_O := $(my_target_crtend_so_o)

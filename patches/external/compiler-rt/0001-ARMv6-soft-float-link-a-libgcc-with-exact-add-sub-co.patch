@@ -1,0 +1,97 @@
+From ef0a4a1cf750e1710f73ae0edebe7fbf5acb236a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 16:44:10 +0000
+Subject: [PATCH] ARMv6 soft-float: link a libgcc with exact add/sub
+ (compiler-rt)
+
+The prebuilt GCC 4.9 (20150123) libgcc __aeabi_{d,f}{add,sub} are wrong
+for subnormal results; ARMv7 never uses them (VFP), ARMv6 soft-float uses
+them for every FP operation. For armv6, TARGET_LIBGCC points to
+obj/hero_libgcc/libgcc.a: the prebuilt minus _arm_addsub{df,sf}3.o plus
+compiler-rt's add/sub/f2d/int->FP builtins (libcompiler_rt-softfp).
+compiler-rt's div is not exact for subnormals, so mul/div stay with libgcc.
+Links now depend on the libgcc file.
+
+---
+ Android.mk                           | 53 ++++++++++++++++++++++++++++
+ lib/builtins/arm/aeabi_rsub_softfp.c |  7 ++++
+ 2 files changed, 60 insertions(+)
+ create mode 100644 lib/builtins/arm/aeabi_rsub_softfp.c
+
+diff --git a/Android.mk b/Android.mk
+index 2130df2..6f71bcf 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -349,6 +349,59 @@ LOCAL_CXX_STL := none
+ 
+ include $(BUILD_STATIC_LIBRARY)
+ 
++#=====================================================================
++# ARMv6 soft-float (HTC Hero, ARM1136 without VFP): fixed libgcc
++#=====================================================================
++# Every FP operation goes through the __aeabi_* helpers. The prebuilt libgcc
++# (GCC 4.9 20150123) gets add/sub wrong for subnormal results; compiler-rt's
++# are exact, while its div flushes subnormal quotients, so mul/div stay with
++# libgcc. libgcc keeps add, sub, the reverse subtracts, f2d and the int->FP
++# conversions in one member per precision (_arm_addsub{df,sf}3.o), so the
++# fixed archive drops those two members and adds compiler-rt's versions of
++# all their symbols. TARGET_LIBGCC points here for armv6
++# (build/core/combo/TARGET_linux-arm.mk). Verified exact against host IEEE
++# results (hero-art softfloat-check/).
++ifeq ($(TARGET_ARCH_VARIANT),armv6)
++
++include $(CLEAR_VARS)
++
++LOCAL_MODULE := libcompiler_rt-softfp
++LOCAL_MODULE_TAGS := optional
++LOCAL_MODULE_CLASS := STATIC_LIBRARIES
++LOCAL_CFLAGS := $(libcompiler_rt_common_CFLAGS) -D__ARM_EABI__
++LOCAL_CLANG := true
++LOCAL_ARM_MODE := arm
++LOCAL_SRC_FILES := \
++  lib/builtins/adddf3.c lib/builtins/subdf3.c \
++  lib/builtins/addsf3.c lib/builtins/subsf3.c \
++  lib/builtins/extendsfdf2.c \
++  lib/builtins/floatsidf.c lib/builtins/floatunsidf.c \
++  lib/builtins/floatdidf.c lib/builtins/floatundidf.c \
++  lib/builtins/floatsisf.c lib/builtins/floatunsisf.c \
++  lib/builtins/floatdisf.c lib/builtins/floatundisf.c \
++  lib/builtins/arm/aeabi_rsub_softfp.c
++LOCAL_ADDITIONAL_DEPENDENCIES := $(LOCAL_PATH)/Android.mk
++LOCAL_SANITIZE := never
++LOCAL_CXX_STL := none
++
++include $(BUILD_STATIC_LIBRARY)
++
++hero_softfp_a := $(LOCAL_BUILT_MODULE)
++$(TARGET_LIBGCC): PRIVATE_PREBUILT := $(TARGET_LIBGCC_PREBUILT)
++$(TARGET_LIBGCC): PRIVATE_SOFTFP := $(hero_softfp_a)
++$(TARGET_LIBGCC): $(TARGET_LIBGCC_PREBUILT) $(hero_softfp_a)
++	@echo "target libgcc (armv6 soft-float fix): $@"
++	$(hide) rm -rf $@.tmp && mkdir -p $@.tmp/o
++	$(hide) cp $(PRIVATE_PREBUILT) $@.tmp/libgcc.a
++	$(hide) $(TARGET_AR) d $@.tmp/libgcc.a _arm_addsubdf3.o _arm_addsubsf3.o
++	$(hide) cd $@.tmp/o && $(abspath $(TARGET_AR)) x $(abspath $(PRIVATE_SOFTFP))
++	$(hide) $(TARGET_AR) rcs $@.tmp/libgcc.a $@.tmp/o/*.o
++	$(hide) if $(TARGET_AR) t $@.tmp/libgcc.a | grep -q '^_arm_addsub'; then echo "$@: buggy libgcc add/sub still present" >&2; exit 1; fi
++	$(hide) mv $@.tmp/libgcc.a $@ && rm -rf $@.tmp
++hero_softfp_a :=
++
++endif
++
+ #=====================================================================
+ # Host Static Library: libcompiler_rt-extras
+ #=====================================================================
+diff --git a/lib/builtins/arm/aeabi_rsub_softfp.c b/lib/builtins/arm/aeabi_rsub_softfp.c
+new file mode 100644
+index 0000000..025365a
+--- /dev/null
++++ b/lib/builtins/arm/aeabi_rsub_softfp.c
+@@ -0,0 +1,7 @@
++/* Added for the ARMv6 soft-float (HTC Hero) target; see Android.mk. */
++/* Reverse subtracts, so that libgcc's _arm_addsub{df,sf}3.o (whose add/sub
++ * are wrong for subnormals) is never pulled in for them. */
++extern double __aeabi_dsub(double, double);
++extern float __aeabi_fsub(float, float);
++double __aeabi_drsub(double a, double b) { return __aeabi_dsub(b, a); }
++float __aeabi_frsub(float a, float b) { return __aeabi_fsub(b, a); }

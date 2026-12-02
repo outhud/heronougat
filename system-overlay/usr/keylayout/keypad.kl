@@ -1,0 +1,11 @@
+# HTC Hero front keys and side volume keys (7.3 driver "keypad"). 232 (KEY_REPLY) is the trackball press.
+key 102   HOME
+key 114   VOLUME_DOWN
+key 115   VOLUME_UP
+key 139   MENU
+key 158   BACK
+key 217   SEARCH
+key 231   CALL
+key 232   DPAD_CENTER
+# 272 (BTN_MOUSE) is dropped by 7.1's InputReader on a keyboard device; kernel patch 0003 sends the press as
+# KEY_REPLY (232), as AOSP trout.

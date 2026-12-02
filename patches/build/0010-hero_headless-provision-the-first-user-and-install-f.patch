@@ -1,0 +1,37 @@
+From 57678a6e51b1d559f194caab4328df51190ed50d Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:17:17 +0000
+Subject: [PATCH 10/23] hero_headless: provision the first user and install
+ fallback keymaps
+
+Without a setup wizard, user_setup_complete remains zero and Android policy
+ignores HOME even when the input mapping is valid. Ship AOSP's small Provision
+app, which sets the normal setup flags once and disables its activity.
+
+The minimal product also omitted the Generic/Virtual framework keymaps.
+Include the fallback layout and character maps used by the physical and
+virtual keys. (hero-art stage6/KEYS.md, 2026-11-23)
+
+---
+ target/product/hero_headless.mk | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+index 13df38c..4cf2f43 100644
+--- a/target/product/hero_headless.mk
++++ b/target/product/hero_headless.mk
+@@ -33,6 +33,14 @@ PRODUCT_PACKAGES += \
+ $(call inherit-product-if-exists, frameworks/base/data/fonts/fonts.mk)
+ $(call inherit-product-if-exists, external/roboto-fonts/fonts.mk)
+ 
++# core_minimal has no setup wizard. The standard AOSP Provision app marks the
++# first user ready, then disables itself; otherwise PhoneWindowManager ignores HOME.
++PRODUCT_PACKAGES += Provision
++PRODUCT_COPY_FILES += \
++    frameworks/base/data/keyboards/Generic.kl:system/usr/keylayout/Generic.kl \
++    frameworks/base/data/keyboards/Generic.kcm:system/usr/keychars/Generic.kcm \
++    frameworks/base/data/keyboards/Virtual.kcm:system/usr/keychars/Virtual.kcm
++
+ # Home screen (stage 5b): HeroHome (hero-art stage5/apps/HeroHome, copied to vendor/hero) and one light
+ # app to open from it. No GPU with OpenGL ES 2.0, so apps draw in software: ro.hero.nohwui makes
+ # DisplayListCanvas.isAvailable() false (frameworks/base hero-armv6).

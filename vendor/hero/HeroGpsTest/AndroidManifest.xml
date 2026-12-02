@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- HeroGpsTest (hero-art D90): asks the GPS provider for fixes and logs only counts (no coordinates). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.hero.gpstest">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="25" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application android:label="GPS test">
+        <activity android:name=".GpsTestActivity" android:exported="true" />
+    </application>
+</manifest>

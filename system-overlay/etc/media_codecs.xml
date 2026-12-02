@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- hero-art stage 12 (D92): Google's software codecs (the Hero has no usable hardware codecs on this kernel). Without
+     this file MediaCodecList is empty and no ringtone/notification can be decoded (s12-a2). Audio and telephony
+     codecs only; video decoders are not in the product yet. -->
+<MediaCodecs>
+    <Include href="media_codecs_google_audio.xml" />
+    <Include href="media_codecs_google_telephony.xml" />
+</MediaCodecs>

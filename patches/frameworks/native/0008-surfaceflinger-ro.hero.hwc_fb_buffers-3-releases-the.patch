@@ -1,0 +1,91 @@
+From 1d0809484916d36d70ddd026f22305cd46204f7d Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:01:04 +0000
+Subject: [PATCH 8/8] surfaceflinger: ro.hero.hwc_fb_buffers=3 releases the
+ previous client target a frame late
+
+hero-art HWC.md section 9: hwcomposer.herohwc flips SurfaceFlinger's client target directly and has no
+release fences. With two buffers SurfaceFlinger draws the next frame into the buffer the panel DMA may
+still read, so the composer had to wait for the flip in prepare(). FramebufferSurface (HWC1) now keeps the
+previous buffer acquired one more frame (setMaxAcquiredBufferCount(2), three buffers in the queue); the
+buffer SurfaceFlinger gets back left the screen two flips earlier. Off by default; hero.hwc.fb_buffers for
+test sessions.
+---
+ .../DisplayHardware/FramebufferSurface.cpp    | 33 +++++++++++++++----
+ .../DisplayHardware/FramebufferSurface.h      |  5 +++
+ 2 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/FramebufferSurface.cpp b/services/surfaceflinger/DisplayHardware/FramebufferSurface.cpp
+index 7368d77..9127fdf 100644
+--- a/services/surfaceflinger/DisplayHardware/FramebufferSurface.cpp
++++ b/services/surfaceflinger/DisplayHardware/FramebufferSurface.cpp
+@@ -25,6 +25,7 @@
+ #include <errno.h>
+ 
+ #include <cutils/log.h>
++#include <cutils/properties.h>
+ 
+ #include <utils/String8.h>
+ 
+@@ -89,6 +90,19 @@ FramebufferSurface::FramebufferSurface(HWComposer& hwc, int disp,
+     mConsumer->setDefaultBufferSize(mHwc.getWidth(disp), mHwc.getHeight(disp));
+ #endif
+     mConsumer->setMaxAcquiredBufferCount(NUM_FRAMEBUFFER_SURFACE_BUFFERS - 1);
++#ifndef USE_HWC2
++    // hero-art (HTC Hero, HWC.md section 9): ro.hero.hwc_fb_buffers=3 gives the client target a third buffer. The
++    // composer flips it directly and has no release fences: with two, SurfaceFlinger would draw the next frame into
++    // the buffer the panel DMA may still be reading, so the composer has to wait for the flip first. Here the
++    // previous buffer is released one frame late (two held, three in the queue): by the time SurfaceFlinger draws
++    // into it again, the composer has started the flip that replaced it (it waits for that before the next flip).
++    int n = property_get_int32("ro.hero.hwc_fb_buffers", 0);
++    if (n <= 0) n = property_get_int32("hero.hwc.fb_buffers", 0);
++    if (n >= 3 && n > NUM_FRAMEBUFFER_SURFACE_BUFFERS) {
++        mHeroHold = mConsumer->setMaxAcquiredBufferCount(2) == NO_ERROR;
++        ALOGI("FramebufferSurface: %s", mHeroHold ? "3 buffers, the previous one held a frame" : "hold refused");
++    }
++#endif
+ }
+ 
+ status_t FramebufferSurface::beginFrame(bool /*mustRecompose*/) {
+@@ -156,12 +170,19 @@ status_t FramebufferSurface::nextBuffer(sp<GraphicBuffer>& outBuffer, sp<Fence>&
+         mPreviousBufferSlot = mCurrentBufferSlot;
+         mPreviousBuffer = mCurrentBuffer;
+ #else
+-        // Release the previous buffer.
+-        err = releaseBufferLocked(mCurrentBufferSlot, mCurrentBuffer,
+-                EGL_NO_DISPLAY, EGL_NO_SYNC_KHR);
+-        if (err < NO_ERROR) {
+-            ALOGE("error releasing buffer: %s (%d)", strerror(-err), err);
+-            return err;
++        // Release the previous buffer (hero-art hold: the one before it, and keep the previous).
++        int slot = mCurrentBufferSlot;
++        sp<GraphicBuffer> buffer = mCurrentBuffer;
++        if (mHeroHold) {
++            slot = mHeroHeldSlot; buffer = mHeroHeldBuffer;
++            mHeroHeldSlot = mCurrentBufferSlot; mHeroHeldBuffer = mCurrentBuffer;
++        }
++        if (slot != BufferQueue::INVALID_BUFFER_SLOT && slot != item.mSlot) {
++            err = releaseBufferLocked(slot, buffer, EGL_NO_DISPLAY, EGL_NO_SYNC_KHR);
++            if (err < NO_ERROR) {
++                ALOGE("error releasing buffer: %s (%d)", strerror(-err), err);
++                return err;
++            }
+         }
+ #endif
+     }
+diff --git a/services/surfaceflinger/DisplayHardware/FramebufferSurface.h b/services/surfaceflinger/DisplayHardware/FramebufferSurface.h
+index 439435a..8aa0e8a 100644
+--- a/services/surfaceflinger/DisplayHardware/FramebufferSurface.h
++++ b/services/surfaceflinger/DisplayHardware/FramebufferSurface.h
+@@ -97,6 +97,11 @@ private:
+     bool mHasPendingRelease;
+     int mPreviousBufferSlot;
+     sp<GraphicBuffer> mPreviousBuffer;
++#else
++    // hero-art (ro.hero.hwc_fb_buffers=3): the previous client target is released one frame late
++    bool mHeroHold = false;
++    int mHeroHeldSlot = BufferQueue::INVALID_BUFFER_SLOT;
++    sp<GraphicBuffer> mHeroHeldBuffer;
+ #endif
+ };
+ 

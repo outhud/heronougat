@@ -1,0 +1,66 @@
+From dbf1c5166ead7ba77c47ab050ea34a3c9acef2a7 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 17:37:48 +0000
+Subject: [PATCH 03/23] hero_headless product (core_minimal on generic_armv6)
+ and the 64-bit binder protocol for the ARMv6 board
+
+HTC Hero ROM 2, stage 5: a headless Android 7.1 userspace on the Hero's
+7.3 LTS kernel. Mainline binder speaks only protocol 8, so the ARMv6 board
+sets TARGET_USES_64_BIT_BINDER. The product caps the Java heap for the
+193 MB phone (ART's default maximum is 256 MB) and sets ro.config.low_ram.
+
+---
+ target/board/generic_armv6/BoardConfig.mk |  4 ++++
+ target/product/AndroidProducts.mk         |  1 +
+ target/product/hero_headless.mk           | 18 ++++++++++++++++++
+ 3 files changed, 23 insertions(+)
+ create mode 100644 target/product/hero_headless.mk
+
+diff --git a/target/board/generic_armv6/BoardConfig.mk b/target/board/generic_armv6/BoardConfig.mk
+index 6566fcf..5248226 100644
+--- a/target/board/generic_armv6/BoardConfig.mk
++++ b/target/board/generic_armv6/BoardConfig.mk
+@@ -6,3 +6,7 @@ TARGET_CPU_VARIANT := generic
+ TARGET_CPU_ABI := armeabi
+ TARGET_CPU_ABI2 :=
+ WITH_DEXPREOPT := false
++
++# Stage 5 (Android userspace on the Hero's 7.x LTS kernel): mainline binder speaks only the 64-bit
++# protocol (version 8); a 32-bit userspace must use it too (BINDER_IPC_32BIT off).
++TARGET_USES_64_BIT_BINDER := true
+diff --git a/target/product/AndroidProducts.mk b/target/product/AndroidProducts.mk
+index 9b5554a..b06abbf 100644
+--- a/target/product/AndroidProducts.mk
++++ b/target/product/AndroidProducts.mk
+@@ -52,6 +52,7 @@ PRODUCT_MAKEFILES := \
+     $(LOCAL_DIR)/generic_mips.mk \
+     $(LOCAL_DIR)/aosp_arm.mk \
+     $(LOCAL_DIR)/aosp_armv6.mk \
++    $(LOCAL_DIR)/hero_headless.mk \
+     $(LOCAL_DIR)/full.mk \
+     $(LOCAL_DIR)/aosp_x86.mk \
+     $(LOCAL_DIR)/full_x86.mk \
+diff --git a/target/product/hero_headless.mk b/target/product/hero_headless.mk
+new file mode 100644
+index 0000000..5bb1cf5
+--- /dev/null
++++ b/target/product/hero_headless.mk
+@@ -0,0 +1,18 @@
++#
++# HTC Hero ROM 2, stage 5: a headless Android 7.1 userspace on the ARMv6 soft-float board
++# (generic_armv6). core_minimal: init, servicemanager, logd, zygote, system_server, the native
++# daemons and the framework, without the full product's apps.
++#
++$(call inherit-product, $(SRC_TARGET_DIR)/product/core_minimal.mk)
++
++PRODUCT_NAME := hero_headless
++PRODUCT_DEVICE := generic_armv6
++PRODUCT_BRAND := generic_armv6
++PRODUCT_MODEL := Hero headless (ARMv6)
++
++# Android's init sets overcommit itself; the Hero has 193 MB, so cap the Java heap (ART default 256 MB).
++PRODUCT_PROPERTY_OVERRIDES += \
++    dalvik.vm.heapsize=64m \
++    dalvik.vm.heapgrowthlimit=48m \
++    dalvik.vm.heapstartsize=4m \
++    ro.config.low_ram=true

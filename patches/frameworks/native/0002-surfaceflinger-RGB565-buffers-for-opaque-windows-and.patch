@@ -1,0 +1,115 @@
+From bd65991836da32a236632886e1ea125a70a09083 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:36:16 +0000
+Subject: [PATCH 2/5] surfaceflinger: RGB565 buffers for opaque windows and the
+ client target (ro.hero.rgb565, ro.hero.hwc_fb565)
+
+* surfaceflinger: ro.hero.rgb565 gives opaque windows RGB_565 buffers
+On the HTC Hero (ARMv6, RGB565 panel, software composition) every opaque
+window got RGBX_8888 buffers: apps drew 32-bit pixels and SurfaceFlinger
+converted each one to 16 bits every frame in PixelFlinger (89-127
+generated instructions per pixel). Android 2.x used
+RGB_565 for opaque windows; with ro.hero.rgb565=1 do that again.
+Translucent windows keep RGBA_8888. Unset (every other device): no
+change.
+
+* surfaceflinger: ro.hero.rgb565 in SurfaceFlinger_hwc1.cpp too
+The HWC1 build (TARGET_USES_HWC2 unset, as on the Hero) compiles
+SurfaceFlinger_hwc1.cpp, not SurfaceFlinger.cpp; the previous commit
+changed only the latter.
+
+* surfaceflinger: ro.hero.hwc_fb565: RGB565 client target with a HWC 1.1+
+With a hardware composer of version 1.1 or later, HWComposer gave the client target (FramebufferSurface)
+and the EGL config SurfaceFlinger renders it with RGBA_8888 unconditionally ("FIXME: what should we set
+the format to?"). On the HTC Hero's RGB565 panel that doubles the client target's memory (two 960 KB
+buffers at the GPU composer's power-of-two pitch, in a 10 MB pool) and PixelFlinger's write bandwidth.
+ro.hero.hwc_fb565=1 (or hero.hwc.fb565=1, read when SurfaceFlinger starts) makes both RGB_565, as the
+framebuffer-HAL path already was. Unset: no change.
+
+---
+ .../DisplayHardware/HWComposer_hwc1.cpp              | 12 ++++++++++--
+ services/surfaceflinger/SurfaceFlinger.cpp           |  9 +++++++--
+ services/surfaceflinger/SurfaceFlinger_hwc1.cpp      |  9 +++++++--
+ 3 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+index ef41658..ce22df5 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
++++ b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+@@ -49,6 +49,14 @@
+ #include "../Layer.h"           // needed only for debugging
+ #include "../SurfaceFlinger.h"
+ 
++// HTC Hero (hero-art stage 13h, HWC.md): with a HWC 1.1+ the client target (FramebufferSurface) and the
++// EGL config SurfaceFlinger renders it with were always RGBA_8888, twice the memory and bandwidth of the
++// RGB565 panel. ro.hero.hwc_fb565=1 (or hero.hwc.fb565=1, read when SurfaceFlinger starts) makes them
++// RGB_565, as the framebuffer HAL path already was. Unset: stock behaviour.
++static bool heroClientTarget565() {
++    return property_get_bool("ro.hero.hwc_fb565", false) || property_get_bool("hero.hwc.fb565", false);
++}
++
+ namespace android {
+ 
+ #define MIN_HWC_HEADER_VERSION HWC_HEADER_VERSION
+@@ -424,7 +432,7 @@ status_t HWComposer::queryDisplayProperties(int disp) {
+     }
+ 
+     // FIXME: what should we set the format to?
+-    mDisplayData[disp].format = HAL_PIXEL_FORMAT_RGBA_8888;
++    mDisplayData[disp].format = heroClientTarget565() ? HAL_PIXEL_FORMAT_RGB_565 : HAL_PIXEL_FORMAT_RGBA_8888;
+     mDisplayData[disp].connected = true;
+     return NO_ERROR;
+ }
+@@ -853,7 +861,7 @@ int HWComposer::getVisualID() const {
+         // FIXME: temporary hack until HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED
+         // is supported by the implementation. we can only be in this case
+         // if we have HWC 1.1
+-        return HAL_PIXEL_FORMAT_RGBA_8888;
++        return heroClientTarget565() ? HAL_PIXEL_FORMAT_RGB_565 : HAL_PIXEL_FORMAT_RGBA_8888;
+         //return HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;
+     } else {
+         return mFbDev->format;
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 8e7e577..6f836e3 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -2513,10 +2513,15 @@ status_t SurfaceFlinger::createNormalLayer(const sp<Client>& client,
+     case PIXEL_FORMAT_TRANSLUCENT:
+         format = PIXEL_FORMAT_RGBA_8888;
+         break;
+-    case PIXEL_FORMAT_OPAQUE:
+-        format = PIXEL_FORMAT_RGBX_8888;
++    case PIXEL_FORMAT_OPAQUE: {
++        // ro.hero.rgb565 (HTC Hero, ARMv6, no GPU composition): opaque windows get RGB_565 buffers, as on
++        // Android 2.x. The panel is RGB565, so apps draw half the bytes and composition copies 16-bit
++        // pixels instead of converting every 32-bit pixel each frame. Unset: stock behaviour.
++        static const bool rgb565 = property_get_bool("ro.hero.rgb565", false);
++        format = rgb565 ? PIXEL_FORMAT_RGB_565 : PIXEL_FORMAT_RGBX_8888;
+         break;
+     }
++    }
+ 
+     *outLayer = new Layer(this, client, name, w, h, flags);
+     status_t err = (*outLayer)->setBuffers(w, h, format, flags);
+diff --git a/services/surfaceflinger/SurfaceFlinger_hwc1.cpp b/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
+index b32f652..51f4986 100644
+--- a/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
++++ b/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
+@@ -2429,10 +2429,15 @@ status_t SurfaceFlinger::createNormalLayer(const sp<Client>& client,
+     case PIXEL_FORMAT_TRANSLUCENT:
+         format = PIXEL_FORMAT_RGBA_8888;
+         break;
+-    case PIXEL_FORMAT_OPAQUE:
+-        format = PIXEL_FORMAT_RGBX_8888;
++    case PIXEL_FORMAT_OPAQUE: {
++        // ro.hero.rgb565 (HTC Hero, ARMv6, no GPU composition): opaque windows get RGB_565 buffers, as on
++        // Android 2.x. The panel is RGB565, so apps draw half the bytes and composition copies 16-bit
++        // pixels instead of converting every 32-bit pixel each frame. Unset: stock behaviour.
++        static const bool rgb565 = property_get_bool("ro.hero.rgb565", false);
++        format = rgb565 ? PIXEL_FORMAT_RGB_565 : PIXEL_FORMAT_RGBX_8888;
+         break;
+     }
++    }
+ 
+     *outLayer = new Layer(this, client, name, w, h, flags);
+     status_t err = (*outLayer)->setBuffers(w, h, format, flags);

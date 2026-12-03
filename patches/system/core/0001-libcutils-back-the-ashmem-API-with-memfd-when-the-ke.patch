@@ -1,7 +1,7 @@
-From e6e81f5af3bb802eb20d04ef427bf22cf57dd21b Mon Sep 17 00:00:00 2001
+From de04f79d82a3d6b0b4a23aadcfc3f3e460a17557 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
-Date: Thu, 19 Nov 2026 16:26:48 +0000
-Subject: [PATCH 1/4] libcutils: back the ashmem API with memfd when the kernel
+Date: Wed, 2 Dec 2026 23:35:19 +0000
+Subject: [PATCH 1/3] libcutils: back the ashmem API with memfd when the kernel
  has no ashmem (ARMv6 variant)
 
 HTC Hero ROM 2 (aosp_armv6): the Hero's 7.x LTS kernel has no ashmem
@@ -15,9 +15,9 @@ driver; the choice is made once per process.
 Only built with -DLIBCUTILS_ASHMEM_MEMFD for TARGET_ARCH-VARIANT arm-armv6;
 stock builds are unchanged.
 
-Tested: hero-art rom2/ashmem/ashmem_test 17/17 under QEMU (memfd) and on
+Tested: an ashmem API test 17/17 under QEMU (memfd) and on
 the Hero with the 7.3.5 kernel; ART on it (no memfd shim): Hello, boot
-image, run-tests 280/7/2 unchanged under QEMU, stage 4 A-E PASS on 7.3.5.
+image, run-tests 280/7/2 unchanged under QEMU, the boot image and JIT tests PASS on 7.3.5.
 
 ---
  libcutils/Android.mk   |   5 ++

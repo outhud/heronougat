@@ -63,6 +63,23 @@ if [ "${RELEASE:-0}" = 1 ]; then
   for f in etc/firmware/ti-connectivity/wl1251-fw.bin etc/firmware/msm7k_acoustic.bin lib/liboemcamera.so lib/herohwc/libGLES_qcom.so; do
     mkdir -p "$S/$(dirname "$f")"; : > "$S/$f"; chmod 644 "$S/$f"; done
   echo "release: vendor placeholders"
+  # Development tools (vendor/hero/dev-packages.txt, HERO_DEV=true builds): removing them from the product does not
+  # remove what an earlier build installed into out/, so their installed files (module-info.json) are deleted here.
+  python3 -I - "$AOSP" "$S" <<'PY'
+import json, os, shutil, sys
+aosp, S = sys.argv[1:]
+info = json.load(open(os.path.join(aosp, 'out/target/product/generic_armv6/module-info.json')))
+pre = 'out/target/product/generic_armv6/system/'; n = 0
+for m in open(os.path.join(aosp, 'vendor/hero/dev-packages.txt')).read().split():
+    for p in info.get(m, {}).get('installed', []):
+        if not p.startswith(pre): continue
+        rel = p[len(pre):]; parts = rel.split('/')
+        t = os.path.join(S, *parts[:2]) if parts[0] in ('app', 'priv-app') else os.path.join(S, rel)
+        if os.path.isdir(t): shutil.rmtree(t); n += 1
+        elif os.path.lexists(t): os.remove(t); n += 1
+        if os.path.lexists(t): sys.exit('release: %s still there' % t)
+print('release: %d development tool paths removed' % n)
+PY
 fi
 if [ -n "${KMOD:-}" ]; then
   mkdir -p "$S/lib/modules"; cp "$KMOD"/modules/*.ko "$S/lib/modules/"; chmod 644 "$S"/lib/modules/*.ko

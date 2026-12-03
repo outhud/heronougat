@@ -1,0 +1,103 @@
+From be97647d7b0b1c46416a429567fb97fb722c4fe0 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:36:09 +0000
+Subject: [PATCH 2/5] Devices without OpenGL ES 2.0 (ro.hero.nohwui) and
+ without a keyguard service at start
+
+* Keyguard-less devices: no stuck scrim; ro.hero.nohwui for devices without OpenGL ES 2.0
+HTC Hero ROM 2 (hero_headless, no SystemUI, software GL only):
+- KeyguardServiceDelegate.onScreenTurningOn: when bindService failed
+  (deviceHasKeyguard false) nothing will ever connect, so do not show the
+  scrim and release the screen-on listener at once. Boot 9/10 dumps showed
+  the KeyguardScrim covering the 320x480 panel.
+- DisplayListCanvas.isAvailable(): false when ro.hero.nohwui=1, so windows
+  draw in software instead of starting HWUI's RenderThread, which needs
+  OpenGL ES 2.0 (the Hero has only libagl, GLES 1.x).
+Both are no-ops on devices with a keyguard and without the property.
+
+* WindowStateAnimator: with ro.hero.nohwui, hardware-accelerated windows keep their format
+Every window of an app that targets API 14+ carries FLAG_HARDWARE_ACCELERATED,
+and WindowStateAnimator gave all of them a translucent surface (RGBA_8888),
+which GL rendering needs. With ro.hero.nohwui (no OpenGL ES 2.0: every
+window is drawn in software, DisplayListCanvas unavailable) that only costs:
+32-bit buffers and per-pixel blending in composition.
+Calculator stayed RGBA_8888 although SurfaceFlinger gives opaque windows
+RGB_565 under ro.hero.rgb565. Under ro.hero.nohwui, ignore the flag here.
+
+---
+ core/jni/android_view_DisplayListCanvas.cpp            |  5 +++++
+ .../policy/keyguard/KeyguardServiceDelegate.java       | 10 ++++++++++
+ .../com/android/server/wm/WindowStateAnimator.java     |  9 +++++++--
+ 3 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/core/jni/android_view_DisplayListCanvas.cpp b/core/jni/android_view_DisplayListCanvas.cpp
+index d6f9db58..44fdc184 100644
+--- a/core/jni/android_view_DisplayListCanvas.cpp
++++ b/core/jni/android_view_DisplayListCanvas.cpp
+@@ -204,6 +204,11 @@ static void android_view_DisplayListCanvas_drawLayer(JNIEnv* env, jobject clazz,
+ 
+ static jboolean android_view_DisplayListCanvas_isAvailable(JNIEnv* env, jobject clazz) {
+     char prop[PROPERTY_VALUE_MAX];
++    // ro.hero.nohwui=1: no OpenGL ES 2.0 on this device (the HTC Hero has only the software
++    // renderer, GLES 1.x), so HWUI's RenderThread cannot start; windows then draw in software.
++    if (property_get_bool("ro.hero.nohwui", false)) {
++        return JNI_FALSE;
++    }
+     if (property_get("ro.kernel.qemu", prop, NULL) == 0) {
+         // not in the emulator
+         return JNI_TRUE;
+diff --git a/services/core/java/com/android/server/policy/keyguard/KeyguardServiceDelegate.java b/services/core/java/com/android/server/policy/keyguard/KeyguardServiceDelegate.java
+index 29a1f071..c6ef3653 100644
+--- a/services/core/java/com/android/server/policy/keyguard/KeyguardServiceDelegate.java
++++ b/services/core/java/com/android/server/policy/keyguard/KeyguardServiceDelegate.java
+@@ -288,6 +288,16 @@ public class KeyguardServiceDelegate {
+     }
+ 
+     public void onScreenTurningOn(final DrawnListener drawnListener) {
++        if (mKeyguardService == null && !mKeyguardState.deviceHasKeyguard) {
++            // No keyguard on this device at all (bindService failed: a minimal product without
++            // SystemUI, such as the HTC Hero's hero_headless). Nothing will ever connect, so do not
++            // cover the screen with the scrim and do not hold the screen-on listener.
++            if (drawnListener != null) {
++                drawnListener.onDrawn();
++            }
++            mKeyguardState.screenState = SCREEN_STATE_TURNING_ON;
++            return;
++        }
+         if (mKeyguardService != null) {
+             if (DEBUG) Log.v(TAG, "onScreenTurnedOn(showListener = " + drawnListener + ")");
+             mKeyguardService.onScreenTurningOn(new KeyguardShowDelegate(drawnListener));
+diff --git a/services/core/java/com/android/server/wm/WindowStateAnimator.java b/services/core/java/com/android/server/wm/WindowStateAnimator.java
+index ec3208b3..084034f8 100644
+--- a/services/core/java/com/android/server/wm/WindowStateAnimator.java
++++ b/services/core/java/com/android/server/wm/WindowStateAnimator.java
+@@ -78,6 +78,11 @@ import java.io.PrintWriter;
+  * Keep track of animations and surface operations for a single WindowState.
+  **/
+ class WindowStateAnimator {
++    // ro.hero.nohwui (devices without OpenGL ES 2.0, which draw every window in software): a window's
++    // FLAG_HARDWARE_ACCELERATED no longer forces a translucent (RGBA_8888) surface, which only GL rendering
++    // needs. Opaque windows then get the format they ask for (RGB_565 with ro.hero.rgb565 in SurfaceFlinger).
++    private static final boolean NO_HWUI = android.os.SystemProperties.getBoolean("ro.hero.nohwui", false);
++
+     static final String TAG = TAG_WITH_CLASS_NAME ? "WindowStateAnimator" : TAG_WM;
+     static final int WINDOW_FREEZE_LAYER = TYPE_LAYER_MULTIPLIER * 200;
+ 
+@@ -732,7 +737,7 @@ class WindowStateAnimator {
+         // Set up surface control with initial size.
+         try {
+ 
+-            final boolean isHwAccelerated = (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
++            final boolean isHwAccelerated = !NO_HWUI && (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
+             final int format = isHwAccelerated ? PixelFormat.TRANSLUCENT : attrs.format;
+             if (!PixelFormat.formatHasAlpha(attrs.format)
+                     // Don't make surface with surfaceInsets opaque as they display a
+@@ -1690,7 +1695,7 @@ class WindowStateAnimator {
+             return false;
+         }
+         final LayoutParams attrs = mWin.getAttrs();
+-        final boolean isHwAccelerated = (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
++        final boolean isHwAccelerated = !NO_HWUI && (attrs.flags & FLAG_HARDWARE_ACCELERATED) != 0;
+         final int format = isHwAccelerated ? PixelFormat.TRANSLUCENT : attrs.format;
+         if (format == mSurfaceFormat) {
+             setOpaqueLocked(!PixelFormat.formatHasAlpha(attrs.format));

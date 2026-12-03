@@ -11,9 +11,9 @@ vendor files at boot from the user's stock ROM (they are never shipped).
 ## What is in this repository
 | Path | What |
 |---|---|
-| `patches/<project>/` | Changes to android-7.1.2_r39, one `git am` series per AOSP project (ART on ARMv6 soft-float, bionic, the build system and the `hero_headless` product, frameworks, system/core, netd, RIL, wpa_supplicant, ...) |
+| `patches/<project>/` | Changes to android-7.1.2_r39, one `git am` series per AOSP project, one patch per topic (ART on ARMv6 soft-float, bionic, the build system's ARMv6 target, frameworks, system/core, netd, RIL, wpa_supplicant, ...) |
 | `apply-patches.sh` | Applies them to a `repo sync`'d tree and links `vendor/hero` into it |
-| `vendor/hero/` | The device's HALs (audio, camera, GPS, gralloc, GPU composer, lights, sensors, vibrator), `hero-vendor` (HTC's files at boot), test apps, resource overlays |
+| `vendor/hero/` | The product (`hero_headless.mk`), the device's HALs (audio, camera, GPS, gralloc, GPU composer, lights, sensors, vibrator), `hero-vendor` (HTC's files at boot), resource overlays, and development tools (`dev-packages.txt`, built only with `HERO_DEV=true`) |
 | `ramdisk/`, `system-overlay/` | init scripts, fstab, ueventd rules, boot logo script; files added to `/system` |
 | `make-boot.sh`, `make-images.sh`, `build-boot-image.sh`, `dexpreopt.sh` | The boot image (2.5 MB boot partition), `system.img`/`userdata.img`, the ART boot image and app odex files, built on the PC |
 | `release/` | The recovery installer (`installer/update-binary`), `make-release.sh`, the module loader generator, the boot logo, the list of accepted stock vendor files (SHA-256 only) |

@@ -1,0 +1,107 @@
+From 4ca42e9a21ef8a15800650c89bea9a7ccda594e9 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:36:11 +0000
+Subject: [PATCH 4/5] ActivityManager: ro.hero.anr_scale for slow devices; no
+ ANR kill of persistent processes
+
+ro.hero.anr_scale (default 1) multiplies the service and broadcast timeouts. With a scale above 1, a
+persistent process (SystemUI) gets the background service timeout, and a late broadcast receiver in
+it moves the queue on without an ANR. On the HTC Hero (ARMv6, 528 MHz) SystemUI's status bar took
+~70 s to build during boot and was killed as a bg anr up to 3 times; each kill restarted the same work.
+
+---
+ .../com/android/server/am/ActiveServices.java | 21 +++++++++++++------
+ .../server/am/ActivityManagerService.java     |  4 ++--
+ .../com/android/server/am/BroadcastQueue.java |  7 +++++++
+ 3 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/services/core/java/com/android/server/am/ActiveServices.java b/services/core/java/com/android/server/am/ActiveServices.java
+index 3f6a83f6..6a332b73 100755
+--- a/services/core/java/com/android/server/am/ActiveServices.java
++++ b/services/core/java/com/android/server/am/ActiveServices.java
+@@ -88,11 +88,22 @@ public final class ActiveServices {
+     private static final boolean LOG_SERVICE_START_STOP = false;
+ 
+     // How long we wait for a service to finish executing.
+-    static final int SERVICE_TIMEOUT = 20*1000;
++    // HTC Hero (ARMv6, 528 MHz): ro.hero.anr_scale multiplies the service and broadcast timeouts (default 1).
++    // SystemUI's start during boot takes longer than 20 s there and was killed as a "bg anr" up to 3 times.
++    static final int HERO_ANR_SCALE = Math.max(1, SystemProperties.getInt("ro.hero.anr_scale", 1));
++    static final int SERVICE_TIMEOUT = 20*1000 * HERO_ANR_SCALE;
+ 
+     // How long we wait for a service to finish executing.
+     static final int SERVICE_BACKGROUND_TIMEOUT = SERVICE_TIMEOUT * 10;
+ 
++    // HTC Hero: with ro.hero.anr_scale > 1, a persistent process (SystemUI) gets the background service
++    // timeout. During boot SystemUI's status bar took ~70 s to build (VolumeUI to StorageNotification,
++    // s8-b2-anr4-ui), past even 80 s once; the "bg anr" kill only restarted the same work.
++    static int heroServiceTimeout(ProcessRecord proc) {
++        return proc.execServicesFg && !(HERO_ANR_SCALE > 1 && proc.persistent)
++                ? SERVICE_TIMEOUT : SERVICE_BACKGROUND_TIMEOUT;
++    }
++
+     // How long a service needs to be running until restarting its process
+     // is no longer considered to be a relaunch of the service.
+     static final int SERVICE_RESTART_DURATION = 1*1000;
+@@ -2827,8 +2838,7 @@ public final class ActiveServices {
+                 return;
+             }
+             final long now = SystemClock.uptimeMillis();
+-            final long maxTime =  now -
+-                    (proc.execServicesFg ? SERVICE_TIMEOUT : SERVICE_BACKGROUND_TIMEOUT);
++            final long maxTime =  now - heroServiceTimeout(proc);
+             ServiceRecord timeout = null;
+             long nextTime = 0;
+             for (int i=proc.executingServices.size()-1; i>=0; i--) {
+@@ -2856,8 +2866,7 @@ public final class ActiveServices {
+                 Message msg = mAm.mHandler.obtainMessage(
+                         ActivityManagerService.SERVICE_TIMEOUT_MSG);
+                 msg.obj = proc;
+-                mAm.mHandler.sendMessageAtTime(msg, proc.execServicesFg
+-                        ? (nextTime+SERVICE_TIMEOUT) : (nextTime + SERVICE_BACKGROUND_TIMEOUT));
++                mAm.mHandler.sendMessageAtTime(msg, nextTime + heroServiceTimeout(proc));
+             }
+         }
+ 
+@@ -2875,7 +2884,7 @@ public final class ActiveServices {
+                 ActivityManagerService.SERVICE_TIMEOUT_MSG);
+         msg.obj = proc;
+         mAm.mHandler.sendMessageAtTime(msg,
+-                proc.execServicesFg ? (now+SERVICE_TIMEOUT) : (now+ SERVICE_BACKGROUND_TIMEOUT));
++                now + heroServiceTimeout(proc));
+     }
+ 
+     /**
+diff --git a/services/core/java/com/android/server/am/ActivityManagerService.java b/services/core/java/com/android/server/am/ActivityManagerService.java
+index a426cbc2..8e2e5200 100644
+--- a/services/core/java/com/android/server/am/ActivityManagerService.java
++++ b/services/core/java/com/android/server/am/ActivityManagerService.java
+@@ -469,8 +469,8 @@ public final class ActivityManagerService extends ActivityManagerNative
+     static final int CPU_MIN_CHECK_DURATION = (DEBUG_POWER_QUICK ? 1 : 5) * 60*1000;
+ 
+     // How long we allow a receiver to run before giving up on it.
+-    static final int BROADCAST_FG_TIMEOUT = 10*1000;
+-    static final int BROADCAST_BG_TIMEOUT = 60*1000;
++    static final int BROADCAST_FG_TIMEOUT = 10*1000 * ActiveServices.HERO_ANR_SCALE;
++    static final int BROADCAST_BG_TIMEOUT = 60*1000 * ActiveServices.HERO_ANR_SCALE;
+ 
+     // How long we wait until we timeout on key dispatching.
+     static final int KEY_DISPATCHING_TIMEOUT = 5*1000;
+diff --git a/services/core/java/com/android/server/am/BroadcastQueue.java b/services/core/java/com/android/server/am/BroadcastQueue.java
+index 8f2e05f7..57a9a773 100644
+--- a/services/core/java/com/android/server/am/BroadcastQueue.java
++++ b/services/core/java/com/android/server/am/BroadcastQueue.java
+@@ -1380,6 +1380,13 @@ public final class BroadcastQueue {
+ 
+         if (app != null) {
+             anrMessage = "Broadcast of " + r.intent.toString();
++            // HTC Hero (ro.hero.anr_scale > 1, see ActiveServices.heroServiceTimeout): a persistent process
++            // (SystemUI) is not killed for a late receiver; the queue still moves on. Its main thread spent
++            // ~70 s building the status bar during boot and a TIME_TICK timed out (s8-b3-persist-ui).
++            if (ActiveServices.HERO_ANR_SCALE > 1 && app.persistent) {
++                Slog.w(TAG, "Hero: no ANR for persistent " + app + " (" + anrMessage + ")");
++                anrMessage = null;
++            }
+         }
+ 
+         if (mPendingBroadcast == r) {

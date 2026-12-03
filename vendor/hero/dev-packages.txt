@@ -1,0 +1,9 @@
+HeroBench
+gltri
+binderstress
+loopdio
+tapper
+gralloc.herodrm
+hwcomposer.herogpu
+herogpu-test
+herogpu-surface-test

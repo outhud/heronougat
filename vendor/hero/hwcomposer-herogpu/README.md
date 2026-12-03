@@ -17,7 +17,7 @@ Run from `hero-art`:
 
 ```sh
 stage6/build-gpu.sh
-GPU_HWC=1 GPU_VALIDATE=1 stage6/make-boot.sh \
+EBI1_MIN_KHZ=0 GPU_HWC=1 GPU_VALIDATE=1 stage6/make-boot.sh \
   aosp/out/hero-stage6/kernel-4/m4build/lts-cd1dfb6-s6-b1a1d2e-20261120T112720Z
 ```
 
@@ -31,6 +31,8 @@ blob versions are rejected. The original remains untouched; the generated copy
 has SHA-256 `fb49202e5a0a8e21f1f89b7c215f523c5e03150e1aa7826d210cff837a0ccee7`.
 It is copied into the generated ramdisk, never into tracked source. This is the
 same driver already tested by `gltri`; no new kernel or clock settings are used.
+The explicit `EBI1_MIN_KHZ=0` reproduces this trial's 61.44 MHz memory bus;
+the normal stage 6 boot default now requests 160 MHz after separate validation.
 The ramdisk bind-mounts its HAL directory before graphics services start. The
 system image and userdata image do not need replacing. All processes must use
 the matching gralloc: its new handle magic rejects the older layout.
@@ -66,7 +68,7 @@ for `dlopen` and restored immediately; no linker policy changes are required.
 
 Prepare chooses the complete stack or software composition for the complete
 stack. RGB565, RGBA8888, RGBX8888 and BGRA8888 are supported, with integer crops,
-all Android transforms, visible regions, and premultiplied/coverage blending.
+all Android transforms, visible regions, nearest-neighbor scaling, and premultiplied/coverage blending.
 Unknown handles, protected buffers, skip layers, invalid geometry, unsupported
 formats, excessive texture sizes or more than 16 layers use software. A GPU
 failure disables GPU composition for the rest of the session and invalidates
@@ -91,3 +93,26 @@ renderer string in SurfaceFlinger still describes the software RenderEngine.
 Reference: [AOSP hardware composer](https://source.android.com/docs/core/graphics/implement-hwc).
 The Android 7.1 contracts used here are in the local
 `hardware/libhardware/include/hardware/hwcomposer.h` and `hwcomposer_defs.h`.
+
+## Verified phone results
+
+The clean trial [s6-gpu-hwc-2](../../../results/stage6/s6-gpu-hwc-2/README.md)
+passed the software and full-size GPU pixel suites. The native two-layer test
+confirmed GPU → software → GPU assignments on the same SurfaceFlinger instance;
+the last sample had 63 cumulative GPU frames, 44 software frames and no failures.
+The exact generated boot image passed the kernel layout proof. See that trial's
+evidence for boot and scrolling results; the earlier exploratory trial included
+HAL restarts and must not be used as a boot/performance baseline.
+
+HeroBench in that trial measured **3.2–3.6 fps**, versus the earlier optimized
+software results of 6.5–7.0 fps (historical comparison). The final counters were
+314 GPU frames and zero failures. Keep this path opt-in: it works, but is slower
+for the measured scrolling workload. It still includes uploads and readback;
+no UI speedup is claimed.
+
+The exact tested GPU boot image is saved locally as
+`aosp/out/hero-stage6/gpu-composer-boot/boot.img` (SHA-256
+`03536c63c1d24baa718795bad46930c0be33a7dd18253c38cdc81b5035da1a7f`).
+The ordinary `aosp/out/hero-stage6/boot/` image is regenerated with the software
+defaults after validation. Use the saved image explicitly through `BOOTIMG`, or
+run the `GPU_HWC=1` build command above to generate another GPU image.

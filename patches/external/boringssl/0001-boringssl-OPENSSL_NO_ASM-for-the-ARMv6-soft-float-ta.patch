@@ -1,15 +1,15 @@
-From a2fc0e1f1022a4e981eb2730b2f21cb4514cb513 Mon Sep 17 00:00:00 2001
+From 72f6edc9c4b74db7e0225f81939ff79dd6576541 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
-Date: Wed, 18 Nov 2026 19:45:53 +0000
+Date: Wed, 2 Dec 2026 23:35:23 +0000
 Subject: [PATCH] boringssl: OPENSSL_NO_ASM for the ARMv6 soft-float target
  (TARGET_ARCH_VARIANT=armv6)
 
 The linux-arm perlasm files carry NEON, ARMv8-crypto and Thumb-2 routines
 next to the ARMv4 ones (__ARM_MAX_ARCH__ is 8 in arm_arch.h), so libcrypto.so
-failed the hero-art ISA gate (6,313 violations; the generic routines only had
+held 6,313 instructions an ARMv6 core without VFP cannot run (the build's ISA check; the generic routines only had
 nop {0} padding). On the HTC Hero (ARM1136JF-S, ARMv6, no VFP/NEON) build
 the portable C implementations only: libcrypto, libssl and bssl are then
-gate-clean, bssl md5/sha1/sha224/sha256/sha384/sha512sum match the host's,
+free of ARMv7/VFP instructions, bssl md5/sha1/sha224/sha256/sha384/sha512sum match the host's,
 and bssl speed runs every algorithm under qemu -cpu arm1136,vfp=off.
 
 ---

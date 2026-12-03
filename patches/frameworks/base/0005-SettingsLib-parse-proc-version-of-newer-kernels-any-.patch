@@ -1,0 +1,29 @@
+From 82229628c11601984de9801e87bf830889314635 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:36:11 +0000
+Subject: [PATCH 5/5] SettingsLib: parse /proc/version of newer kernels (any
+ compiler text in parentheses)
+
+Settings > About phone showed the kernel version as Unavailable on the HTC Hero's 7.3 kernel, whose
+/proc/version reads (arm-linux-gnueabi-gcc (...) 13.3.0, GNU ld (...) 2.42): the pattern only took
+(gcc ...).
+
+---
+ .../src/com/android/settingslib/DeviceInfoUtils.java          | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/packages/SettingsLib/src/com/android/settingslib/DeviceInfoUtils.java b/packages/SettingsLib/src/com/android/settingslib/DeviceInfoUtils.java
+index b04948b7..5fc4371d 100644
+--- a/packages/SettingsLib/src/com/android/settingslib/DeviceInfoUtils.java
++++ b/packages/SettingsLib/src/com/android/settingslib/DeviceInfoUtils.java
+@@ -83,7 +83,9 @@ public class DeviceInfoUtils {
+         final String PROC_VERSION_REGEX =
+                 "Linux version (\\S+) " + /* group 1: "3.0.31-g6fb96c9" */
+                 "\\((\\S+?)\\) " +        /* group 2: "x@y.com" (kernel builder) */
+-                "(?:\\(gcc.+? \\)) " +    /* ignore: GCC version information */
++                // HTC Hero (7.3 kernel): newer kernels print "(arm-linux-gnueabi-gcc (...) 13.3.0, GNU ld
++                // (...) 2.42)"; any parenthesised compiler text is accepted (lazy, so it ends before " #1").
++                "(?:\\(.*?(?:gcc|clang).*?\\)) " + /* ignore: compiler version information */
+                 "(#\\d+) " +              /* group 3: "#1" */
+                 "(?:.*?)?" +              /* ignore: optional SMP, PREEMPT, and any CONFIG_FLAGS */
+                 "((Sun|Mon|Tue|Wed|Thu|Fri|Sat).+)"; /* group 4: "Thu Jun 28 11:02:39 PDT 2012" */

@@ -1,7 +1,7 @@
-From dedd8fc9f3fd89e4ff5a2d42a3bc6dea888ab495 Mon Sep 17 00:00:00 2001
+From 2a54fed0fad57bdbfa19927a686ee379fb5c8114 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
-Date: Wed, 18 Nov 2026 16:44:09 +0000
-Subject: [PATCH 02/23] ARMv6 soft-float: link a libgcc with exact add/sub
+Date: Wed, 2 Dec 2026 23:36:45 +0000
+Subject: [PATCH 2/2] ARMv6 soft-float: link a libgcc with exact add/sub
  (compiler-rt)
 
 The prebuilt GCC 4.9 (20150123) libgcc __aeabi_{d,f}{add,sub} are wrong

@@ -1,0 +1,146 @@
+From acaa8ac2a510108e61e552cd328696be7aa715e8 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:37:01 +0000
+Subject: [PATCH 6/7] ARMv6: intrinsics, an allow-list of the ARMv6-safe ones
+
+* ARMv6: intrinsics on, an allow-list of the ARMv6-safe ones
+43 intrinsics whose ARM code is ARM-state ARMv6 with no FP: numberOfLeadingZeros, the
+reverseBytes ones, Math.abs/min/max for int/long, Memory peek/poke, Thread.currentThread,
+the Unsafe get/put/CAS int/object/long ones (ldrd/strd: atomic on the variant; their barriers
+are IP-safe), and String charAt/compareTo/indexOf/newStringFrom*/getCharsNoCheck. Excluded:
+the FP ones (VFP), the rbit ones (Integer/Long.reverse, numberOfTrailingZeros), StringEquals
+(cbz) and SystemArrayCopy (not reviewed); they stay calls.
+ART_ARMV6_INTRINSICS_OFF ("all" or a comma-separated list of names) in dex2oat's environment
+turns intrinsics off for bisecting; it found the StringCharAt / mode-3 bug.
+
+Tested (QEMU arm1136,vfp=off): boot image 51219/51244 methods, free of ARMv7/VFP instructions; Hello identical;
+the FP test bit-identical; run-tests 280/7/2 (the known lists), 082-inline-execute and
+123-inline-execute2 pass.
+
+* ARMv6: StringEquals intrinsic on (compare-and-branch instead of cbz)
+ARM state has no cbz; on the variant StringEquals uses CompareAndBranchIfZero (cmp + beq; the
+flags it clobbers are set again by the next cmp). Stock Thumb-2 still emits cbz. Tested: boot
+image free of ARMv7/VFP instructions, Hello identical, the FP test bit-identical, run-tests 280/7/2 (020-string,
+021-string2, 082-inline-execute, 123-inline-execute2 pass).
+
+* ARMv6: SystemArrayCopy intrinsic on
+Its ARM code is ARMv6-clean as it stands (ldr/str with immediate post-index, add/cmp/b and
+compare-and-branch helpers). 45 of the 73 ARM intrinsics are now on for the variant; the FP
+and rbit ones stay calls. Tested: boot image free of ARMv7/VFP instructions, Hello identical, the FP test
+bit-identical, run-tests 280/7/2 (011-array-copy, 096-array-copy-concurrent-gc pass).
+
+---
+ compiler/optimizing/intrinsics_arm.cc | 85 +++++++++++++++++++++++++--
+ 1 file changed, 81 insertions(+), 4 deletions(-)
+
+diff --git a/compiler/optimizing/intrinsics_arm.cc b/compiler/optimizing/intrinsics_arm.cc
+index b7cde35..899dc73 100644
+--- a/compiler/optimizing/intrinsics_arm.cc
++++ b/compiler/optimizing/intrinsics_arm.cc
+@@ -16,6 +16,9 @@
+ 
+ #include "intrinsics_arm.h"
+ 
++#include <stdlib.h>
++#include <sstream>
++
+ #include "arch/arm/instruction_set_features_arm.h"
+ #include "art_method.h"
+ #include "code_generator_arm.h"
+@@ -41,10 +44,79 @@ ArenaAllocator* IntrinsicCodeGeneratorARM::GetAllocator() {
+ 
+ using IntrinsicSlowPathARM = IntrinsicSlowPath<InvokeDexCallingConventionVisitorARM>;
+ 
++// The ARMv6 variant (ARM state, no VFP): the intrinsics whose code is ARMv6 ARM-state code with
++// no FP. Excluded: the FP ones (VFP registers and instructions), rbit (Integer/Long.reverse,
++// numberOfTrailingZeros). An
++// excluded intrinsic stays a normal call, which is correct.
++static bool IsArmv6Intrinsic(Intrinsics intrinsic) {
++  switch (intrinsic) {
++    case Intrinsics::kIntegerNumberOfLeadingZeros:
++    case Intrinsics::kLongNumberOfLeadingZeros:
++    case Intrinsics::kIntegerReverseBytes:
++    case Intrinsics::kLongReverseBytes:
++    case Intrinsics::kShortReverseBytes:
++    case Intrinsics::kMathAbsInt:
++    case Intrinsics::kMathAbsLong:
++    case Intrinsics::kMathMinIntInt:
++    case Intrinsics::kMathMaxIntInt:
++    case Intrinsics::kMemoryPeekByte:
++    case Intrinsics::kMemoryPeekIntNative:
++    case Intrinsics::kMemoryPeekLongNative:
++    case Intrinsics::kMemoryPeekShortNative:
++    case Intrinsics::kMemoryPokeByte:
++    case Intrinsics::kMemoryPokeIntNative:
++    case Intrinsics::kMemoryPokeLongNative:
++    case Intrinsics::kMemoryPokeShortNative:
++    case Intrinsics::kThreadCurrentThread:
++    case Intrinsics::kUnsafeGet:
++    case Intrinsics::kUnsafeGetVolatile:
++    case Intrinsics::kUnsafeGetLong:
++    case Intrinsics::kUnsafeGetLongVolatile:
++    case Intrinsics::kUnsafeGetObject:
++    case Intrinsics::kUnsafeGetObjectVolatile:
++    case Intrinsics::kUnsafePut:
++    case Intrinsics::kUnsafePutOrdered:
++    case Intrinsics::kUnsafePutVolatile:
++    case Intrinsics::kUnsafePutObject:
++    case Intrinsics::kUnsafePutObjectOrdered:
++    case Intrinsics::kUnsafePutObjectVolatile:
++    case Intrinsics::kUnsafePutLong:
++    case Intrinsics::kUnsafePutLongOrdered:
++    case Intrinsics::kUnsafePutLongVolatile:
++    case Intrinsics::kUnsafeCASInt:
++    case Intrinsics::kUnsafeCASObject:
++    case Intrinsics::kStringCharAt:
++    case Intrinsics::kStringCompareTo:
++    case Intrinsics::kStringEquals:
++    case Intrinsics::kStringIndexOf:
++    case Intrinsics::kStringIndexOfAfter:
++    case Intrinsics::kStringNewStringFromBytes:
++    case Intrinsics::kStringNewStringFromChars:
++    case Intrinsics::kStringNewStringFromString:
++    case Intrinsics::kStringGetCharsNoCheck:
++    case Intrinsics::kSystemArrayCopy:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// ART_ARMV6_INTRINSICS_OFF (dex2oat's environment): "all", or a comma-separated list of
++// intrinsic names (as printed, e.g. "UnsafeCASInt,StringCharAt") to leave as calls (bisecting).
++static bool Armv6IntrinsicTurnedOff(Intrinsics intrinsic) {
++  static const char* const env = getenv("ART_ARMV6_INTRINSICS_OFF");
++  if (env == nullptr || env[0] == '\0') {
++    return false;
++  }
++  std::string list = std::string(",") + env + ",";
++  std::ostringstream name;
++  name << intrinsic;
++  return list == ",all," || list.find("," + name.str() + ",") != std::string::npos;
++}
++
+ bool IntrinsicLocationsBuilderARM::TryDispatch(HInvoke* invoke) {
+-  if (!kArmUsesThumb2) {
+-    // The ARMv6 variant: the intrinsics use Thumb-2/ARMv7 forms (cbz, IT, rbit, ldrexd loops,
+-    // literals) and VFP. None is enabled yet; the invoke is a normal call, which is correct.
++  if (!kArmUsesThumb2 &&
++      (!IsArmv6Intrinsic(invoke->GetIntrinsic()) || Armv6IntrinsicTurnedOff(invoke->GetIntrinsic()))) {
+     return false;
+   }
+   Dispatch(invoke);
+@@ -1079,7 +1151,12 @@ void IntrinsicCodeGeneratorARM::VisitStringEquals(HInvoke* invoke) {
+   __ cmp(temp, ShifterOperand(temp1));
+   __ b(&return_false, NE);
+   // Return true if both strings are empty.
+-  __ cbz(temp, &return_true);
++  if (kArmUsesThumb2) {
++    __ cbz(temp, &return_true);
++  } else {
++    // ARM state has no cbz (the flags it would clobber are set again below).
++    __ CompareAndBranchIfZero(temp, &return_true);
++  }
+ 
+   // Reference equality check, return true if same reference.
+   __ cmp(str, ShifterOperand(arg));

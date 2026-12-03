@@ -1,0 +1,30 @@
+From 129edb5e0fabbbfb9989627fd6e96c3de05e6df6 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:35:19 +0000
+Subject: [PATCH 3/3] init: wait 15 s for a property-set caller (stock 2 s)
+
+On the Hero (ARMv6, one core, often 100 % busy after boot) a caller can be preempted for more than 2 s between
+connect() and send(); the set fails and SystemProperties.set() throws, which killed system_server
+(GnssLocationProvider on SIM_STATE_CHANGED).
+
+---
+ init/property_service.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/init/property_service.cpp b/init/property_service.cpp
+index 5c1ae79..ece1d39 100644
+--- a/init/property_service.cpp
++++ b/init/property_service.cpp
+@@ -240,7 +240,11 @@ static void handle_property_set_fd()
+     socklen_t cr_size = sizeof(cr);
+     char * source_ctx = NULL;
+     struct pollfd ufds[1];
+-    const int timeout_ms = 2 * 1000;  /* Default 2 sec timeout for caller to send property. */
++    /* hero: 15 s (stock 2 s). On the Hero (ARMv6, one core, often 100 % busy after boot) a caller can be preempted
++     * for over 2 s between connect() and send(); the set then fails and SystemProperties.set() throws, which killed
++     * system_server (hero-art s12-a1: GnssLocationProvider on SIM_STATE_CHANGED). init waits longer for a slow
++     * caller instead. */
++    const int timeout_ms = 15 * 1000;
+     int nr;
+ 
+     if ((s = accept(property_set_fd, (struct sockaddr *) &addr, &addr_size)) < 0) {

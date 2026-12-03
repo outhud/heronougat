@@ -1,0 +1,1411 @@
+From 143670ee33c1cb4a0369fa2ef1b269857d546f5c Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:37:00 +0000
+Subject: [PATCH 4/7] ARMv6: Arm32Assembler ARMv6 mode (literal pools,
+ immediates, barriers, jump tables)
+
+Arm32Assembler gets an `armv6` constructor argument, default !kArmUsesThumb2, so only the
+ARMv6 soft-float variant (ART_ARM_V6) uses it and the stock ARMv7 assembler is unchanged.
+In ARMv6 mode:
+- constants: mov/orr or mvn/bic chains of rotated 8-bit fields (at most 4 instructions,
+  fewest over all starting rotations); AddConstant uses add/sub chains without IP unless
+  the flags are needed; CmpConstant uses cmn with -value (the ARMv7 path tests ~value);
+- literal pools in line ("islands"): ldr rt, [pc, #+/-4095]; a pool is emitted with a
+  branch around it before the oldest pending load runs out of reach, after unconditional
+  branches when convenient, and at the end of the code. Code never moves, so
+  GetAdjustedPosition is the identity. 64-bit literals are two ldr. ScopedNoLiteralPool
+  keeps sequences contiguous;
+- jump tables: add base, pc, #imm ... add pc, pc, disp; table in line, patched at the end;
+- dmb -> mov ip, #0; mcr p15, 0, ip, c7, c10, 5 (clobbers IP);
+- sbfx/ubfx -> sxtb/sxth/uxth/and/lsr or a shift pair; mls -> mul ip + sub; orn ->
+  mvn ip + orr; nop -> mov r0, r0 (the hint nop is v6K);
+- ldrd/strd with an odd register or an offset beyond 8 bits -> one ldm/stm (so the
+  faulting instruction of an implicit null check is still the last one);
+- movw/movt/rbit/sdiv/udiv and every VFP (cp10/cp11) or other unconditional encoding
+  except clrex are refused with a CHECK.
+
+assembler_arm32_test: on the ARMv6 build GNU as runs with -march=armv6 -mfloat-abi=soft
+(-march=armv6k for ldrexd/strexd); sbfx/ubfx are checked as their ARMv6 expansions; new
+Armv6Sequences checks fixed sequences against GNU as; Arm32V6Semantics (every build, the
+mode is a constructor argument) runs the emitted code in a small interpreter: 20k
+LoadImmediate and 40k AddConstant values, all sbfx/ubfx fields, literal pools over 12 KB
+of code, and a jump table. 55/55 pass.
+
+build-art-host-compiler-gtest-binaries / build-art-target-compiler-gtest-binaries build
+the compiler gtests without core images and without running them (no adb).
+
+---
+ build/Android.gtest.mk                     |  15 +
+ compiler/utils/arm/assembler_arm32.cc      | 491 +++++++++++++++++++--
+ compiler/utils/arm/assembler_arm32.h       |  98 +++-
+ compiler/utils/arm/assembler_arm32_test.cc | 451 +++++++++++++++++++
+ 4 files changed, 1026 insertions(+), 29 deletions(-)
+
+diff --git a/build/Android.gtest.mk b/build/Android.gtest.mk
+index 7534991..ee1f815 100644
+--- a/build/Android.gtest.mk
++++ b/build/Android.gtest.mk
+@@ -686,10 +686,25 @@ build-art-target-gtest-binaries: \
+     $(TARGET_OUT_SHARED_LIBRARIES)/libopenjdkd.so \
+     $(TARGET_OUT_JAVA_LIBRARIES)/core-libart-testdex.jar \
+     $(TARGET_OUT_JAVA_LIBRARIES)/core-oj-testdex.jar
++
++# The same for the target compiler gtests (codegen_test executes the code it generates when
++# the ISA matches the process: the ARMv6 code generator under qemu-user, stage 3).
++.PHONY: build-art-target-compiler-gtest-binaries
++build-art-target-compiler-gtest-binaries: build-art-target-gtest-binaries \
++    $(foreach file,$(COMPILER_GTEST_TARGET_SRC_FILES), \
++      $(ART_TARGET_NATIVETEST_OUT)/$(TARGET_ARCH)/$(notdir $(basename $(file))))
+ endif
+ ifeq ($(ART_BUILD_HOST),true)
+   $(foreach file,$(RUNTIME_GTEST_HOST_SRC_FILES), $(eval $(call define-art-gtest,host,$(file),,libbacktrace)))
+   $(foreach file,$(COMPILER_GTEST_HOST_SRC_FILES), $(eval $(call define-art-gtest,host,$(file),art/compiler,libartd-compiler libbacktrace libnativeloader)))
++
++# Build the host compiler gtest binaries (the assembler tests compare with GNU as; codegen_test
++# compiles for every ISA) without the host core image and without running them. Used for the
++# ARMv6 assembler and code generator (stage 3).
++.PHONY: build-art-host-compiler-gtest-binaries
++build-art-host-compiler-gtest-binaries: \
++    $(foreach file,$(COMPILER_GTEST_HOST_SRC_FILES), \
++      $(HOST_OUT_EXECUTABLES)/$(notdir $(basename $(file)))64)
+ endif
+ 
+ # Used outside the art project to get a list of the current tests
+diff --git a/compiler/utils/arm/assembler_arm32.cc b/compiler/utils/arm/assembler_arm32.cc
+index 0a227b2..7fa0b39 100644
+--- a/compiler/utils/arm/assembler_arm32.cc
++++ b/compiler/utils/arm/assembler_arm32.cc
+@@ -136,11 +136,19 @@ void Arm32Assembler::orr(Register rd, Register rn, const ShifterOperand& so,
+ }
+ 
+ 
+-void Arm32Assembler::orn(Register rd ATTRIBUTE_UNUSED,
+-                         Register rn ATTRIBUTE_UNUSED,
+-                         const ShifterOperand& so ATTRIBUTE_UNUSED,
+-                         Condition cond ATTRIBUTE_UNUSED,
+-                         SetCc set_cc ATTRIBUTE_UNUSED) {
++void Arm32Assembler::orn(Register rd,
++                         Register rn,
++                         const ShifterOperand& so,
++                         Condition cond,
++                         SetCc set_cc) {
++  if (armv6_) {
++    // ARM has no orn: rd = rn | ~so through IP (the code generator selects orn for
++    // HBitwiseNegatedRight and for constants whose complement is encodable).
++    CHECK_NE(rn, IP);
++    mvn(IP, so, cond);
++    orr(rd, rn, ShifterOperand(IP), cond, set_cc);
++    return;
++  }
+   LOG(FATAL) << "orn is not supported on ARM32";
+ }
+ 
+@@ -178,6 +186,15 @@ void Arm32Assembler::mla(Register rd, Register rn, Register rm, Register ra,
+ 
+ void Arm32Assembler::mls(Register rd, Register rn, Register rm, Register ra,
+                          Condition cond) {
++  if (armv6_) {
++    // ARMv6 has no mls (v6T2): rd = ra - rn * rm through IP.
++    CHECK_NE(rn, IP);
++    CHECK_NE(rm, IP);
++    CHECK_NE(ra, IP);
++    mul(IP, rn, rm, cond);
++    sub(rd, ra, ShifterOperand(IP), cond);
++    return;
++  }
+   // Assembler registers rd, rn, rm, ra are encoded as rn, rm, rs, rd.
+   EmitMulOp(cond, B22 | B21, ra, rd, rn, rm);
+ }
+@@ -198,6 +215,7 @@ void Arm32Assembler::umull(Register rd_lo, Register rd_hi, Register rn,
+ 
+ 
+ void Arm32Assembler::sdiv(Register rd, Register rn, Register rm, Condition cond) {
++  CHECK(!armv6_) << "sdiv is not available on ARMv6";
+   CHECK_NE(rd, kNoRegister);
+   CHECK_NE(rn, kNoRegister);
+   CHECK_NE(rm, kNoRegister);
+@@ -214,6 +232,7 @@ void Arm32Assembler::sdiv(Register rd, Register rn, Register rm, Condition cond)
+ 
+ 
+ void Arm32Assembler::udiv(Register rd, Register rn, Register rm, Condition cond) {
++  CHECK(!armv6_) << "udiv is not available on ARMv6";
+   CHECK_NE(rd, kNoRegister);
+   CHECK_NE(rn, kNoRegister);
+   CHECK_NE(rm, kNoRegister);
+@@ -235,6 +254,25 @@ void Arm32Assembler::sbfx(Register rd, Register rn, uint32_t lsb, uint32_t width
+   CHECK_NE(cond, kNoCondition);
+   CHECK_LE(lsb, 31U);
+   CHECK(1U <= width && width <= 32U) << width;
++  if (armv6_) {
++    // ARMv6 has no sbfx (v6T2): sxtb/sxth, or a shift pair.
++    CHECK_LE(lsb + width, 32U);
++    if (lsb == 0u && (width == 8u || width == 16u)) {
++      Emit((static_cast<int32_t>(cond) << kConditionShift) | (width == 8u ? 0x06af0070 : 0x06bf0070) |
++           (static_cast<int32_t>(rd) << kRdShift) | static_cast<int32_t>(rn));
++    } else if (width == 32u) {
++      mov(rd, ShifterOperand(rn), cond);
++    } else {
++      uint32_t left = 32u - lsb - width;
++      Register src = rn;
++      if (left != 0u) {
++        Lsl(rd, rn, left, cond);
++        src = rd;
++      }
++      Asr(rd, src, 32u - width, cond);
++    }
++    return;
++  }
+   uint32_t widthminus1 = width - 1;
+ 
+   int32_t encoding = (static_cast<int32_t>(cond) << kConditionShift) |
+@@ -254,6 +292,25 @@ void Arm32Assembler::ubfx(Register rd, Register rn, uint32_t lsb, uint32_t width
+   CHECK_NE(cond, kNoCondition);
+   CHECK_LE(lsb, 31U);
+   CHECK(1U <= width && width <= 32U) << width;
++  if (armv6_) {
++    // ARMv6 has no ubfx (v6T2): and, uxth, lsr, or a shift pair.
++    CHECK_LE(lsb + width, 32U);
++    if (lsb == 0u && width <= 8u) {
++      and_(rd, rn, ShifterOperand((1u << width) - 1u), cond);
++    } else if (lsb == 0u && width == 16u) {
++      Emit((static_cast<int32_t>(cond) << kConditionShift) | 0x06ff0070 |
++           (static_cast<int32_t>(rd) << kRdShift) | static_cast<int32_t>(rn));
++    } else if (width == 32u) {
++      mov(rd, ShifterOperand(rn), cond);
++    } else if (lsb + width == 32u) {
++      Lsr(rd, rn, lsb, cond);
++    } else {
++      uint32_t left = 32u - lsb - width;
++      Lsl(rd, rn, left, cond);
++      Lsr(rd, rd, 32u - width, cond);
++    }
++    return;
++  }
+   uint32_t widthminus1 = width - 1;
+ 
+   int32_t encoding = (static_cast<int32_t>(cond) << kConditionShift) |
+@@ -556,6 +613,7 @@ void Arm32Assembler::bl(Label* label, Condition cond) {
+ 
+ 
+ void Arm32Assembler::MarkExceptionHandler(Label* label) {
++  ScopedNoLiteralPool no_pool(this);  // IsInstructionForExceptionHandling matches the sequence.
+   EmitType01(AL, 1, TST, kCcSet, PC, R0, ShifterOperand(0));
+   Label l;
+   b(&l);
+@@ -565,11 +623,30 @@ void Arm32Assembler::MarkExceptionHandler(Label* label) {
+ 
+ 
+ void Arm32Assembler::Emit(int32_t value) {
++  if (armv6_) {
++    CheckArmv6Encoding(value);
++    MaybeEmitLiteralPool();
++  }
+   AssemblerBuffer::EnsureCapacity ensured(&buffer_);
+   buffer_.Emit<int32_t>(value);
+ }
+ 
+ 
++void Arm32Assembler::CheckArmv6Encoding(int32_t value) const {
++  uint32_t insn = static_cast<uint32_t>(value);
++  uint32_t cond = insn >> 28;
++  if (cond == 0xfu) {
++    // Unconditional space: only clrex (v6K, which the ARM1136 r1p2 runs) is expected.
++    CHECK_EQ(insn, 0xf57ff01fu) << "not an ARMv6 instruction: " << std::hex << insn;
++    return;
++  }
++  // Coprocessor instructions on cp10/cp11 are VFP (or NEON): none on the soft-float variant.
++  bool coproc = ((insn >> 25) & 7u) == 6u || ((insn >> 24) & 0xfu) == 0xeu;
++  CHECK(!(coproc && ((insn >> 9) & 7u) == 5u)) << "VFP instruction on ARMv6 soft float: "
++                                               << std::hex << insn;
++}
++
++
+ void Arm32Assembler::EmitType01(Condition cond,
+                                 int type,
+                                 Opcode opcode,
+@@ -707,6 +784,10 @@ void Arm32Assembler::EmitShiftRegister(Condition cond,
+ 
+ 
+ void Arm32Assembler::EmitBranch(Condition cond, Label* label, bool link) {
++  if (armv6_) {
++    // Any literal pool goes before the branch, whose offset depends on its position.
++    MaybeEmitLiteralPool();
++  }
+   if (label->IsBound()) {
+     EmitType5(cond, label->Position() - buffer_.Size(), link);
+   } else {
+@@ -715,6 +796,12 @@ void Arm32Assembler::EmitBranch(Condition cond, Label* label, bool link) {
+     EmitType5(cond, label->position_, link);
+     label->LinkTo(position);
+   }
++  if (armv6_ && cond == AL && !link && !pending_literal_loads_.empty() &&
++      pool_block_depth_ == 0u &&
++      buffer_.Size() - pending_literal_loads_.front().position > kLiteralReach / 2u) {
++    // Nothing falls through an unconditional branch: a free place for the pool.
++    EmitLiteralPool(/* branch_around */ false);
++  }
+ }
+ 
+ 
+@@ -733,6 +820,7 @@ void Arm32Assembler::clz(Register rd, Register rm, Condition cond) {
+ 
+ 
+ void Arm32Assembler::movw(Register rd, uint16_t imm16, Condition cond) {
++  CHECK(!armv6_) << "movw is not available on ARMv6";
+   CHECK_NE(cond, kNoCondition);
+   int32_t encoding = static_cast<int32_t>(cond) << kConditionShift |
+                      B25 | B24 | ((imm16 >> 12) << 16) |
+@@ -742,6 +830,7 @@ void Arm32Assembler::movw(Register rd, uint16_t imm16, Condition cond) {
+ 
+ 
+ void Arm32Assembler::movt(Register rd, uint16_t imm16, Condition cond) {
++  CHECK(!armv6_) << "movt is not available on ARMv6";
+   CHECK_NE(cond, kNoCondition);
+   int32_t encoding = static_cast<int32_t>(cond) << kConditionShift |
+                      B25 | B24 | B22 | ((imm16 >> 12) << 16) |
+@@ -780,6 +869,7 @@ void Arm32Assembler::EmitReverseBytes(Register rd, Register rm, Condition cond,
+ 
+ 
+ void Arm32Assembler::rbit(Register rd, Register rm, Condition cond) {
++  CHECK(!armv6_) << "rbit is not available on ARMv6";
+   CHECK_NE(rd, kNoRegister);
+   CHECK_NE(rm, kNoRegister);
+   CHECK_NE(cond, kNoCondition);
+@@ -912,6 +1002,11 @@ void Arm32Assembler::clrex(Condition cond) {
+ 
+ void Arm32Assembler::nop(Condition cond) {
+   CHECK_NE(cond, kNoCondition);
++  if (armv6_) {
++    // The hint nop (0xe320f000) is ARMv6K; ARMv6 uses mov r0, r0.
++    Emit((static_cast<int32_t>(cond) << kConditionShift) | 0x01a00000);
++    return;
++  }
+   int32_t encoding = (static_cast<int32_t>(cond) << kConditionShift) |
+                      B25 | B24 | B21 | (0xf << 12);
+   Emit(encoding);
+@@ -1328,6 +1423,10 @@ void Arm32Assembler::Mov(Register rd, Register rm, Condition cond) {
+ 
+ void Arm32Assembler::Bind(Label* label) {
+   CHECK(!label->IsBound());
++  if (armv6_) {
++    // A pool due now goes before the label, so the label is the next instruction's position.
++    MaybeEmitLiteralPool();
++  }
+   int bound_pc = buffer_.Size();
+   while (label->IsLinked()) {
+     int32_t position = label->Position();
+@@ -1359,27 +1458,225 @@ int Arm32Assembler::DecodeBranchOffset(int32_t inst) {
+ }
+ 
+ 
+-uint32_t Arm32Assembler::GetAdjustedPosition(uint32_t old_position ATTRIBUTE_UNUSED) {
++uint32_t Arm32Assembler::GetAdjustedPosition(uint32_t old_position) {
++  if (armv6_) {
++    // Literal pools are emitted in line and code never moves: positions are final.
++    return old_position;
++  }
+   LOG(FATAL) << "Unimplemented.";
+   UNREACHABLE();
+ }
+ 
+-Literal* Arm32Assembler::NewLiteral(size_t size ATTRIBUTE_UNUSED,
+-                                    const uint8_t* data ATTRIBUTE_UNUSED)  {
+-  LOG(FATAL) << "Unimplemented.";
+-  UNREACHABLE();
++Literal* Arm32Assembler::NewLiteral(size_t size, const uint8_t* data)  {
++  if (!armv6_) {
++    LOG(FATAL) << "Unimplemented.";
++    UNREACHABLE();
++  }
++  CHECK(size == 4u || size == 8u) << size;
++  literals_.emplace_back(size, data);
++  return &literals_.back();
+ }
+ 
+-void Arm32Assembler::LoadLiteral(Register rt ATTRIBUTE_UNUSED,
+-                                 Literal* literal ATTRIBUTE_UNUSED)  {
+-  LOG(FATAL) << "Unimplemented.";
+-  UNREACHABLE();
++void Arm32Assembler::LoadLiteral(Register rt, Literal* literal)  {
++  if (!armv6_) {
++    LOG(FATAL) << "Unimplemented.";
++    UNREACHABLE();
++  }
++  CHECK_EQ(literal->GetSize(), 4u);
++  EmitLiteralLoad(rt, literal, 0u, AL);
+ }
+ 
+-void Arm32Assembler::LoadLiteral(Register rt ATTRIBUTE_UNUSED, Register rt2 ATTRIBUTE_UNUSED,
+-                                 Literal* literal ATTRIBUTE_UNUSED)  {
+-  LOG(FATAL) << "Unimplemented.";
+-  UNREACHABLE();
++void Arm32Assembler::LoadLiteral(Register rt, Register rt2, Literal* literal)  {
++  if (!armv6_) {
++    LOG(FATAL) << "Unimplemented.";
++    UNREACHABLE();
++  }
++  CHECK_EQ(literal->GetSize(), 8u);
++  CHECK_NE(rt, rt2);
++  // Two word loads: ldrd would need an even/odd pair and reaches only 255 bytes. No pool
++  // between them.
++  MaybeEmitLiteralPool();
++  ScopedNoLiteralPool no_pool(this);
++  EmitLiteralLoad(rt, literal, 0u, AL);
++  EmitLiteralLoad(rt2, literal, 1u, AL);
++}
++
++uint32_t Arm32Assembler::PendingPoolSize() const {
++  return pending_pool_bytes_;
++}
++
++void Arm32Assembler::MaybeEmitLiteralPool() {
++  DCHECK(armv6_);
++  if (pending_literal_loads_.empty() || pool_block_depth_ != 0u) {
++    return;
++  }
++  // The pool would start after a branch at the current position; its last word must still be
++  // in reach of the oldest pending load (which reads pc + 8), with room for what is emitted
++  // before the next check.
++  uint32_t current = buffer_.Size();
++  uint32_t oldest_pc = pending_literal_loads_.front().position + 8u;
++  if (current + 4u + PendingPoolSize() + kLiteralPoolMargin > oldest_pc + kLiteralReach) {
++    EmitLiteralPool(/* branch_around */ true);
++  }
++}
++
++void Arm32Assembler::EmitLiteralPool(bool branch_around) {
++  DCHECK(armv6_);
++  CHECK(!pending_literal_loads_.empty());
++  CHECK_EQ(pool_block_depth_, 0u);
++  uint32_t pool_size = PendingPoolSize();
++  // Words go straight to the buffer: a pool is data, and Emit() would check for a pool again.
++  auto emit_word = [this](int32_t word) {
++    AssemblerBuffer::EnsureCapacity ensured(&buffer_);
++    buffer_.Emit<int32_t>(word);
++  };
++  if (branch_around) {
++    // b over (branch offsets are relative to the branch + 8).
++    int32_t encoding = (static_cast<int32_t>(AL) << kConditionShift) | (5 << kTypeShift);
++    emit_word(EncodeBranchOffset(4 + static_cast<int>(pool_size), encoding));
++  }
++  size_t first_copy = literal_copies_.size();
++  for (const PendingLiteralLoad& load : pending_literal_loads_) {
++    uint32_t copy_position = 0u;
++    bool found = false;
++    for (size_t i = first_copy; i != literal_copies_.size(); ++i) {
++      if (literal_copies_[i].literal == load.literal) {
++        copy_position = literal_copies_[i].position;
++        found = true;
++        break;
++      }
++    }
++    if (!found) {
++      copy_position = buffer_.Size();
++      const uint8_t* data = load.literal->GetData();
++      for (uint32_t i = 0; i < load.literal->GetSize(); i += 4u) {
++        int32_t word;
++        memcpy(&word, data + i, sizeof(word));
++        emit_word(word);
++      }
++      literal_copies_.push_back(LiteralCopy{load.literal, copy_position});
++      if (!load.literal->GetLabel()->IsBound()) {
++        load.literal->GetLabel()->BindTo(copy_position);
++      }
++    }
++    uint32_t offset = copy_position + 4u * load.word - (load.position + 8u);
++    CHECK_LE(offset, kLiteralReach) << "literal out of reach";
++    int32_t ldr = buffer_.Load<int32_t>(load.position);
++    ldr = (ldr & ~0xfff) | B23 | static_cast<int32_t>(offset);
++    buffer_.Store<int32_t>(load.position, ldr);
++  }
++  CHECK_EQ(static_cast<uint32_t>(buffer_.Size()),
++           literal_copies_[first_copy].position + pool_size);
++  pending_literal_loads_.clear();
++  pending_pool_bytes_ = 0u;
++  ++pools_emitted_;
++}
++
++void Arm32Assembler::EmitLiteralLoad(Register rt, Literal* literal, uint32_t word,
++                                     Condition cond) {
++  DCHECK(armv6_);
++  CHECK_NE(rt, kNoRegister);
++  CHECK_NE(rt, PC);
++  MaybeEmitLiteralPool();
++  uint32_t position = buffer_.Size();
++  // ldr rt, [pc, #+/-imm12]
++  int32_t ldr = (static_cast<int32_t>(cond) << kConditionShift) | B26 | B24 | B20 |
++                (static_cast<int32_t>(PC) << kRnShift) | (static_cast<int32_t>(rt) << kRdShift);
++  // An earlier copy still in reach (backwards)?
++  for (size_t i = literal_copies_.size(); i != 0u; ) {
++    --i;
++    if (literal_copies_[i].literal == literal) {
++      uint32_t target = literal_copies_[i].position + 4u * word;
++      if (position + 8u - target <= kLiteralReach) {
++        Emit(ldr | static_cast<int32_t>(position + 8u - target));  // U = 0: subtract.
++        DCHECK_EQ(buffer_.Size(), position + 4u);
++        return;
++      }
++      break;  // The latest copy is the nearest.
++    }
++  }
++  Emit(ldr | B23);  // Placeholder, U = 1; the pool patches the offset.
++  DCHECK_EQ(buffer_.Size(), position + 4u);
++  bool literal_pending = false;
++  for (const PendingLiteralLoad& load : pending_literal_loads_) {
++    if (load.literal == literal) {
++      literal_pending = true;
++      break;
++    }
++  }
++  if (!literal_pending) {
++    pending_pool_bytes_ += literal->GetSize();
++  }
++  pending_literal_loads_.push_back(PendingLiteralLoad{position, literal, word});
++}
++
++size_t Arm32Assembler::SplitImmediate(uint32_t value, uint32_t chunks[4]) {
++  // Fewest 8-bit fields at even bit positions (each one an ARM rotated immediate) whose union
++  // is `value`; any 32-bit value needs at most 4. Try every starting position.
++  size_t best = 5u;
++  uint32_t best_chunks[4] = {0u, 0u, 0u, 0u};
++  for (uint32_t start = 0u; start < 32u; start += 2u) {
++    uint32_t rest = value;
++    uint32_t found[4];
++    size_t count = 0u;
++    for (uint32_t step = 0u; step < 16u && rest != 0u && count < 4u; ++step) {
++      uint32_t pos = (start + 2u * step) & 31u;
++      if (((rest >> pos) & 3u) == 0u) {
++        continue;
++      }
++      // The 8-bit field at `pos`, wrapping around bit 31 (a rotated immediate).
++      uint32_t mask = (pos == 0u) ? 0xffu : ((0xffu << pos) | (0xffu >> (32u - pos)));
++      found[count++] = rest & mask;
++      rest &= ~mask;
++      step += 3u;  // The field covers 4 bit pairs.
++    }
++    if (rest == 0u && count < best) {
++      best = count;
++      for (size_t i = 0; i != count; ++i) {
++        best_chunks[i] = found[i];
++      }
++    }
++  }
++  CHECK_LE(best, 4u);
++  for (size_t i = 0; i != best; ++i) {
++    chunks[i] = best_chunks[i];
++  }
++  return best;
++}
++
++void Arm32Assembler::LoadImmediateArmv6(Register rd, int32_t value, Condition cond) {
++  ShifterOperand so;
++  if (ShifterOperandCanHoldArm32(value, &so)) {
++    mov(rd, so, cond);
++    return;
++  }
++  if (ShifterOperandCanHoldArm32(~value, &so)) {
++    mvn(rd, so, cond);
++    return;
++  }
++  // mov + orr chain for `value`, or mvn + bic chain for `~value`: at most 4 instructions.
++  uint32_t pos_chunks[4];
++  uint32_t neg_chunks[4];
++  size_t pos_count = SplitImmediate(static_cast<uint32_t>(value), pos_chunks);
++  size_t neg_count = SplitImmediate(~static_cast<uint32_t>(value), neg_chunks);
++  bool use_neg = neg_count < pos_count;
++  uint32_t* chunks = use_neg ? neg_chunks : pos_chunks;
++  size_t count = use_neg ? neg_count : pos_count;
++  for (size_t i = 0; i != count; ++i) {
++    bool ok = ShifterOperandCanHoldArm32(chunks[i], &so);
++    CHECK(ok);
++    if (i == 0u) {
++      if (use_neg) {
++        mvn(rd, so, cond);
++      } else {
++        mov(rd, so, cond);
++      }
++    } else if (use_neg) {
++      bic(rd, rd, so, cond);
++    } else {
++      orr(rd, rd, so, cond);
++    }
++  }
+ }
+ 
+ void Arm32Assembler::LoadLiteral(SRegister sd ATTRIBUTE_UNUSED,
+@@ -1397,6 +1694,40 @@ void Arm32Assembler::LoadLiteral(DRegister dd ATTRIBUTE_UNUSED,
+ 
+ void Arm32Assembler::AddConstant(Register rd, Register rn, int32_t value,
+                                  Condition cond, SetCc set_cc) {
++  if (armv6_ && value != 0) {
++    ShifterOperand shifter_op;
++    if (ShifterOperandCanHoldArm32(value, &shifter_op)) {
++      add(rd, rn, shifter_op, cond, set_cc);
++    } else if (ShifterOperandCanHoldArm32(-value, &shifter_op)) {
++      sub(rd, rn, shifter_op, cond, set_cc);
++    } else if (set_cc == kCcSet) {
++      // The flags must come from one add of the whole value.
++      CHECK(rn != IP);
++      LoadImmediateArmv6(IP, value, cond);
++      add(rd, rn, ShifterOperand(IP), cond, set_cc);
++    } else {
++      // A chain of adds (or subs) of 8-bit fields: no IP, at most 4 instructions.
++      uint32_t add_chunks[4];
++      uint32_t sub_chunks[4];
++      size_t add_count = SplitImmediate(static_cast<uint32_t>(value), add_chunks);
++      size_t sub_count = SplitImmediate(-static_cast<uint32_t>(value), sub_chunks);
++      bool use_sub = sub_count < add_count;
++      uint32_t* chunks = use_sub ? sub_chunks : add_chunks;
++      size_t count = use_sub ? sub_count : add_count;
++      Register src = rn;
++      for (size_t i = 0; i != count; ++i) {
++        bool ok = ShifterOperandCanHoldArm32(chunks[i], &shifter_op);
++        CHECK(ok);
++        if (use_sub) {
++          sub(rd, src, shifter_op, cond, set_cc);
++        } else {
++          add(rd, src, shifter_op, cond, set_cc);
++        }
++        src = rd;
++      }
++    }
++    return;
++  }
+   if (value == 0 && set_cc != kCcSet) {
+     if (rd != rn) {
+       mov(rd, ShifterOperand(rn), cond, set_cc);
+@@ -1432,6 +1763,19 @@ void Arm32Assembler::AddConstant(Register rd, Register rn, int32_t value,
+ 
+ void Arm32Assembler::CmpConstant(Register rn, int32_t value, Condition cond) {
+   ShifterOperand shifter_op;
++  if (armv6_) {
++    // cmn compares with the negated operand (the ARMv7 path below tests ~value).
++    if (ShifterOperandCanHoldArm32(value, &shifter_op)) {
++      cmp(rn, shifter_op, cond);
++    } else if (ShifterOperandCanHoldArm32(-value, &shifter_op)) {
++      cmn(rn, shifter_op, cond);
++    } else {
++      CHECK(rn != IP);
++      LoadImmediateArmv6(IP, value, cond);
++      cmp(rn, ShifterOperand(IP), cond);
++    }
++    return;
++  }
+   if (ShifterOperandCanHoldArm32(value, &shifter_op)) {
+     cmp(rn, shifter_op, cond);
+   } else if (ShifterOperandCanHoldArm32(~value, &shifter_op)) {
+@@ -1447,6 +1791,10 @@ void Arm32Assembler::CmpConstant(Register rn, int32_t value, Condition cond) {
+ }
+ 
+ void Arm32Assembler::LoadImmediate(Register rd, int32_t value, Condition cond) {
++  if (armv6_) {
++    LoadImmediateArmv6(rd, value, cond);
++    return;
++  }
+   ShifterOperand shifter_op;
+   if (ShifterOperandCanHoldArm32(value, &shifter_op)) {
+     mov(rd, shifter_op, cond);
+@@ -1469,6 +1817,20 @@ void Arm32Assembler::LoadFromOffset(LoadOperandType type,
+                                     Register base,
+                                     int32_t offset,
+                                     Condition cond) {
++  if (armv6_ && type == kLoadWordPair &&
++      ((reg % 2) != 0 || !Address::CanHoldLoadOffsetArm(type, offset))) {
++    // ARM ldrd needs an even/odd pair and an 8-bit offset. One ldm instead, so that the
++    // faulting instruction (implicit null checks) is still the last one.
++    Register high = static_cast<Register>(reg + 1);
++    CHECK(reg != IP && high != IP && high != SP && high != PC);
++    if (offset != 0) {
++      CHECK(base != IP);
++      AddConstant(IP, base, offset, cond);
++      base = IP;
++    }
++    ldm(IA, base, (1 << reg) | (1 << high), cond);
++    return;
++  }
+   if (!Address::CanHoldLoadOffsetArm(type, offset)) {
+     CHECK(base != IP);
+     LoadImmediate(IP, offset, cond);
+@@ -1546,6 +1908,19 @@ void Arm32Assembler::StoreToOffset(StoreOperandType type,
+                                    Register base,
+                                    int32_t offset,
+                                    Condition cond) {
++  if (armv6_ && type == kStoreWordPair &&
++      ((reg % 2) != 0 || !Address::CanHoldStoreOffsetArm(type, offset))) {
++    // As in LoadFromOffset: one stm.
++    Register high = static_cast<Register>(reg + 1);
++    CHECK(reg != IP && high != IP && high != SP && high != PC);
++    if (offset != 0) {
++      CHECK(base != IP);
++      AddConstant(IP, base, offset, cond);
++      base = IP;
++    }
++    stm(IA, base, (1 << reg) | (1 << high), cond);
++    return;
++  }
+   if (!Address::CanHoldStoreOffsetArm(type, offset)) {
+     CHECK(reg != IP);
+     CHECK(base != IP);
+@@ -1618,6 +1993,14 @@ void Arm32Assembler::MemoryBarrier(ManagedRegister mscratch) {
+ 
+ 
+ void Arm32Assembler::dmb(DmbOptions flavor) {
++  if (armv6_) {
++    // ARMv6 has no dmb: the CP15 data memory barrier, mcr p15, 0, ip, c7, c10, 5, with ip = 0
++    // (the register should be zero). Every flavour is a full barrier. Clobbers IP.
++    UNUSED(flavor);
++    mov(IP, ShifterOperand(0));
++    Emit(0xee07cfba);
++    return;
++  }
+   int32_t encoding = 0xf57ff05f;  // dmb
+   Emit(encoding | flavor);
+ }
+@@ -1644,20 +2027,72 @@ void Arm32Assembler::CompareAndBranchIfNonZero(Register r, Label* label) {
+   b(label, NE);
+ }
+ 
+-JumpTable* Arm32Assembler::CreateJumpTable(std::vector<Label*>&& labels ATTRIBUTE_UNUSED,
+-                                           Register base_reg ATTRIBUTE_UNUSED) {
+-  LOG(FATAL) << "CreateJumpTable is not supported on ARM32";
+-  UNREACHABLE();
+-}
+-
+-void Arm32Assembler::EmitJumpTableDispatch(JumpTable* jump_table ATTRIBUTE_UNUSED,
+-                                           Register displacement_reg ATTRIBUTE_UNUSED) {
+-  LOG(FATAL) << "EmitJumpTableDispatch is not supported on ARM32";
+-  UNREACHABLE();
++JumpTable* Arm32Assembler::CreateJumpTable(std::vector<Label*>&& labels, Register base_reg) {
++  if (!armv6_) {
++    LOG(FATAL) << "CreateJumpTable is not supported on ARM32";
++    UNREACHABLE();
++  }
++  // ARMv6 jump table: the table follows the dispatch in line,
++  //     add base, pc, #(table - (this + 8))     <- here
++  //     ...                                      (bias, bounds check, ldr disp, [base, key, lsl #2])
++  //     add pc, pc, disp                         <- EmitJumpTableDispatch
++  //     .word target_i - (dispatch + 8) ...
++  // No literal pool may come between the two, or inside the table.
++  CHECK(pending_jump_table_ == nullptr);
++  MaybeEmitLiteralPool();
++  jump_tables_.emplace_back(std::move(labels));
++  pending_jump_table_ = &jump_tables_.back();
++  pending_jump_table_adr_ = buffer_.Size();
++  ++pool_block_depth_;
++  add(base_reg, PC, ShifterOperand(0));  // Patched by EmitJumpTableDispatch.
++  return pending_jump_table_;
++}
++
++void Arm32Assembler::EmitJumpTableDispatch(JumpTable* jump_table, Register displacement_reg) {
++  if (!armv6_) {
++    LOG(FATAL) << "EmitJumpTableDispatch is not supported on ARM32";
++    UNREACHABLE();
++  }
++  CHECK_EQ(jump_table, pending_jump_table_);
++  uint32_t dispatch = buffer_.Size();
++  add(PC, PC, ShifterOperand(displacement_reg));
++  uint32_t table = buffer_.Size();
++  uint32_t anchor = dispatch + 8u;
++  DCHECK_EQ(table + 4u, anchor);
++  // Patch the table address into the `add base, pc, #imm`.
++  ShifterOperand so;
++  uint32_t distance = table - (pending_jump_table_adr_ + 8u);
++  bool ok = ShifterOperandCanHoldArm32(distance, &so);
++  CHECK(ok) << distance;
++  int32_t adr = buffer_.Load<int32_t>(pending_jump_table_adr_);
++  adr = (adr & ~0xfff) | static_cast<int32_t>(so.encodingArm() & 0xfff);
++  buffer_.Store<int32_t>(pending_jump_table_adr_, adr);
++  // The table (data, so it bypasses Emit's checks), patched in FinalizeCode().
++  for (Label* target : jump_table->GetData()) {
++    AssemblerBuffer::EnsureCapacity ensured(&buffer_);
++    jump_table_entries_.push_back(JumpTableEntry{static_cast<uint32_t>(buffer_.Size()), anchor,
++                                                 target});
++    buffer_.Emit<int32_t>(0);
++  }
++  pending_jump_table_ = nullptr;
++  --pool_block_depth_;
+ }
+ 
+ void Arm32Assembler::FinalizeCode() {
+   ArmAssembler::FinalizeCode();
++  if (armv6_) {
++    CHECK(pending_jump_table_ == nullptr);
++    CHECK_EQ(pool_block_depth_, 0u);
++    if (!pending_literal_loads_.empty()) {
++      // Nothing falls through the end of the code.
++      EmitLiteralPool(/* branch_around */ false);
++    }
++    for (const JumpTableEntry& entry : jump_table_entries_) {
++      CHECK(entry.target->IsBound());
++      int32_t displacement = entry.target->Position() - static_cast<int32_t>(entry.anchor);
++      buffer_.Store<int32_t>(entry.position, displacement);
++    }
++  }
+   // Currently the arm32 assembler does not support fixups, and thus no tracking. We must not call
+   // FinalizeTrackedLabels(), which would lead to an abort.
+ }
+diff --git a/compiler/utils/arm/assembler_arm32.h b/compiler/utils/arm/assembler_arm32.h
+index bc6020e..9b7e123 100644
+--- a/compiler/utils/arm/assembler_arm32.h
++++ b/compiler/utils/arm/assembler_arm32.h
+@@ -19,8 +19,10 @@
+ 
+ #include <vector>
+ 
++#include "base/arena_containers.h"
+ #include "base/logging.h"
+ #include "constants_arm.h"
++#include "globals.h"
+ #include "utils/arm/managed_register_arm.h"
+ #include "utils/arm/assembler_arm.h"
+ #include "offsets.h"
+@@ -30,13 +32,60 @@ namespace arm {
+ 
+ class Arm32Assembler FINAL : public ArmAssembler {
+  public:
+-  explicit Arm32Assembler(ArenaAllocator* arena) : ArmAssembler(arena) {}
++  // `armv6`: emit ARMv6 code only (the ARMv6 soft-float variant, ART_ARM_V6): no movw/movt
++  // (constants come from mov/orr chains or a literal pool), no ubfx/sbfx (shift pairs or
++  // sxt/uxt), no dmb (CP15 barrier), no mls/rbit/sdiv/udiv, no VFP, ARMv6 nop; plus literal
++  // pools and jump tables, which ARMv7 mode does not have. The default follows the build, so
++  // the stock ARMv7 build keeps the ARMv7 assembler unchanged.
++  explicit Arm32Assembler(ArenaAllocator* arena, bool armv6 = !kArmUsesThumb2)
++      : ArmAssembler(arena),
++        armv6_(armv6),
++        literals_(arena->Adapter(kArenaAllocAssembler)),
++        pending_literal_loads_(arena->Adapter(kArenaAllocAssembler)),
++        literal_copies_(arena->Adapter(kArenaAllocAssembler)),
++        jump_tables_(arena->Adapter(kArenaAllocAssembler)),
++        jump_table_entries_(arena->Adapter(kArenaAllocAssembler)),
++        pool_block_depth_(0u),
++        pending_pool_bytes_(0u),
++        pools_emitted_(0u),
++        pending_jump_table_(nullptr),
++        pending_jump_table_adr_(0u) {}
+   virtual ~Arm32Assembler() {}
+ 
+   bool IsThumb() const OVERRIDE {
+     return false;
+   }
+ 
++  bool IsArmv6() const {
++    return armv6_;
++  }
++
++  // Number of literal pools emitted so far (for tests and statistics).
++  size_t NumberOfLiteralPools() const {
++    return pools_emitted_;
++  }
++
++  // While a ScopedNoLiteralPool is alive, no literal pool is emitted into the instruction
++  // stream, so the code emitted in the scope is contiguous (for example a jump table
++  // dispatch and its table). Scopes must be short: a pending literal must still be in reach
++  // (4 KiB) when the scope ends.
++  class ScopedNoLiteralPool {
++   public:
++    explicit ScopedNoLiteralPool(Arm32Assembler* assembler) : assembler_(assembler) {
++      assembler_->pool_block_depth_++;
++    }
++    ~ScopedNoLiteralPool() {
++      assembler_->pool_block_depth_--;
++    }
++   private:
++    Arm32Assembler* const assembler_;
++    DISALLOW_COPY_AND_ASSIGN(ScopedNoLiteralPool);
++  };
++
++  // Emit the pending literals now, after a branch around them, if any are pending.
++  // Called by the code generator at block boundaries when a pool would be needed soon.
++  void EmitLiteralPoolIfNeeded() { MaybeEmitLiteralPool(); }
++
+   // Data-processing instructions.
+   virtual void and_(Register rd, Register rn, const ShifterOperand& so,
+                     Condition cond = AL, SetCc set_cc = kCcDontCare) OVERRIDE;
+@@ -320,6 +369,53 @@ class Arm32Assembler FINAL : public ArmAssembler {
+   void FinalizeCode() OVERRIDE;
+ 
+  private:
++  // ARMv6 literal pools ("islands"). A literal load is `ldr rt, [pc, #+/-imm12]`, so its
++  // literal must be within 4 KiB. Loads whose literal is not yet in the instruction stream
++  // are pending; before that range runs out (or at the end of the code), a pool is emitted
++  // in line: `b over; .word literals...; over:`. Code is never moved afterwards, so label
++  // positions are final when bound (GetAdjustedPosition is the identity). A literal can have
++  // several copies in different pools, so a literal used by more than one pool cannot carry
++  // a linker patch (the ARMv6 code generator uses no patched literals).
++  struct PendingLiteralLoad {
++    uint32_t position;   // Of the ldr.
++    Literal* literal;
++    uint32_t word;       // Which word of the literal (0 or 1).
++  };
++  struct LiteralCopy {
++    const Literal* literal;
++    uint32_t position;   // Of the copy in the instruction stream.
++  };
++  struct JumpTableEntry {
++    uint32_t position;   // Of the table word.
++    uint32_t anchor;     // The pc value the dispatch adds the word to.
++    Label* target;
++  };
++
++  static constexpr uint32_t kLiteralReach = 4095u;
++  // Room kept for code emitted between two pool checks (blocked scopes, multi-word macros).
++  static constexpr uint32_t kLiteralPoolMargin = 512u;
++
++  void CheckArmv6Encoding(int32_t value) const;
++  uint32_t PendingPoolSize() const;
++  void MaybeEmitLiteralPool();
++  void EmitLiteralPool(bool branch_around);
++  void EmitLiteralLoad(Register rt, Literal* literal, uint32_t word, Condition cond);
++  // Instruction count of the mov/orr (or mvn/bic) chain for `value`; fills `chunks`.
++  static size_t SplitImmediate(uint32_t value, uint32_t chunks[4]);
++  void LoadImmediateArmv6(Register rd, int32_t value, Condition cond);
++
++  const bool armv6_;
++  ArenaDeque<Literal> literals_;
++  ArenaVector<PendingLiteralLoad> pending_literal_loads_;
++  ArenaVector<LiteralCopy> literal_copies_;
++  ArenaDeque<JumpTable> jump_tables_;
++  ArenaVector<JumpTableEntry> jump_table_entries_;
++  uint32_t pool_block_depth_;
++  uint32_t pending_pool_bytes_;  // Size of the pool the pending loads need.
++  size_t pools_emitted_;
++  JumpTable* pending_jump_table_;     // Created, not yet dispatched.
++  uint32_t pending_jump_table_adr_;   // Position of its `add base, pc, #imm`.
++
+   void EmitType01(Condition cond,
+                   int type,
+                   Opcode opcode,
+diff --git a/compiler/utils/arm/assembler_arm32_test.cc b/compiler/utils/arm/assembler_arm32_test.cc
+index e570e22..c1e70c6 100644
+--- a/compiler/utils/arm/assembler_arm32_test.cc
++++ b/compiler/utils/arm/assembler_arm32_test.cc
+@@ -21,6 +21,8 @@
+ 
+ #include "base/macros.h"
+ #include "base/stl_util.h"
++#include "base/stringprintf.h"
++#include "globals.h"
+ #include "utils/arm/assembler_arm_test.h"
+ 
+ namespace art {
+@@ -50,6 +52,11 @@ class AssemblerArm32Test : public AssemblerArmTest<arm::Arm32Assembler,
+   }
+ 
+   std::string GetAssemblerParameters() OVERRIDE {
++    if (!kArmUsesThumb2) {
++      // The ARMv6 soft-float variant (ART_ARM_V6): the assembler is in ARMv6 mode, so GNU as
++      // must accept everything it emits as plain ARMv6.
++      return " -march=armv6 -mfloat-abi=soft";
++    }
+     // Arm-v7a, cortex-a15 (means we have sdiv).
+     return " -march=armv7-a -mcpu=cortex-a15 -mfpu=neon";
+   }
+@@ -635,6 +642,59 @@ class AssemblerArm32Test : public AssemblerArmTest<arm::Arm32Assembler,
+ 
+   static constexpr const char* kArm32AssemblyHeader = ".arm\n";
+ 
++ protected:
++  // ARMv6 mode: sbfx/ubfx expand to ARMv6 instructions. Emit them for a set of registers and
++  // conditions and return the expected assembly, which GNU as (-march=armv6) must accept and
++  // encode identically. The semantics are checked by Arm32V6Semantics.Bitfield.
++  std::string BitfieldV6(bool sign, const std::vector<std::pair<uint32_t, uint32_t>>& imms) {
++    static const char* const kConds[] = {
++        "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "" };
++    const arm::Register regs[] = { arm::R0, arm::R1, arm::R4, arm::R8, arm::R12, arm::R14 };
++    std::string expected;
++    for (arm::Register rd : regs) {
++      for (arm::Register rn : regs) {
++        for (arm::Condition cond : conditions_) {
++          for (const std::pair<uint32_t, uint32_t>& imm : imms) {
++            uint32_t lsb = imm.first;
++            uint32_t width = imm.second;
++            if (lsb + width > 32u) {
++              continue;
++            }
++            const char* c = kConds[cond];
++            int d = static_cast<int>(rd);
++            int n = static_cast<int>(rn);
++            if (sign) {
++              GetAssembler()->sbfx(rd, rn, lsb, width, cond);
++            } else {
++              GetAssembler()->ubfx(rd, rn, lsb, width, cond);
++            }
++            uint32_t left = 32u - lsb - width;
++            if (width == 32u) {
++              expected += StringPrintf("mov%s r%d, r%d\n", c, d, n);
++            } else if (sign && lsb == 0u && (width == 8u || width == 16u)) {
++              expected += StringPrintf("sxt%s%s r%d, r%d\n", width == 8u ? "b" : "h", c, d, n);
++            } else if (!sign && lsb == 0u && width <= 8u) {
++              expected += StringPrintf("and%s r%d, r%d, #%u\n", c, d, n, (1u << width) - 1u);
++            } else if (!sign && lsb == 0u && width == 16u) {
++              expected += StringPrintf("uxth%s r%d, r%d\n", c, d, n);
++            } else if (!sign && left == 0u) {
++              expected += StringPrintf("mov%s r%d, r%d, lsr #%u\n", c, d, n, lsb);
++            } else {
++              int src = n;
++              if (left != 0u) {
++                expected += StringPrintf("mov%s r%d, r%d, lsl #%u\n", c, d, n, left);
++                src = d;
++              }
++              expected += StringPrintf("mov%s r%d, r%d, %s #%u\n", c, d, src,
++                                       sign ? "asr" : "lsr", 32u - width);
++            }
++          }
++        }
++      }
++    }
++    return expected;
++  }
++
+   std::vector<arm::Register*> registers_;
+   std::vector<arm::Condition> conditions_;
+   std::vector<arm::SetCc> set_ccs_;
+@@ -666,6 +726,10 @@ TEST_F(AssemblerArm32Test, Sbfx) {
+ 
+   immediates.push_back({31, 1});
+ 
++  if (!kArmUsesThumb2) {
++    DriverStr(BitfieldV6(true, immediates), "sbfx");
++    return;
++  }
+   DriverStr(RepeatRRiiC(&arm::Arm32Assembler::sbfx, immediates,
+                         "sbfx{cond} {reg1}, {reg2}, #{imm1}, #{imm2}"), "sbfx");
+ }
+@@ -690,6 +754,10 @@ TEST_F(AssemblerArm32Test, Ubfx) {
+ 
+   immediates.push_back({31, 1});
+ 
++  if (!kArmUsesThumb2) {
++    DriverStr(BitfieldV6(false, immediates), "ubfx");
++    return;
++  }
+   DriverStr(RepeatRRiiC(&arm::Arm32Assembler::ubfx, immediates,
+                         "ubfx{cond} {reg1}, {reg2}, #{imm1}, #{imm2}"), "ubfx");
+ }
+@@ -713,10 +781,16 @@ TEST_F(AssemblerArm32Test, Smull) {
+ }
+ 
+ TEST_F(AssemblerArm32Test, Sdiv) {
++  if (!kArmUsesThumb2) {
++    return;  // No divide instruction on ARMv6 (the code generator calls pIdivmod).
++  }
+   T4Helper(&arm::Arm32Assembler::sdiv, true, "sdiv{cond} {reg1}, {reg2}, {reg3}", "sdiv");
+ }
+ 
+ TEST_F(AssemblerArm32Test, Udiv) {
++  if (!kArmUsesThumb2) {
++    return;  // No divide instruction on ARMv6 (the code generator calls pIdivmod).
++  }
+   T4Helper(&arm::Arm32Assembler::udiv, true, "udiv{cond} {reg1}, {reg2}, {reg3}", "udiv");
+ }
+ 
+@@ -852,6 +926,9 @@ TEST_F(AssemblerArm32Test, Bx) {
+ }
+ 
+ TEST_F(AssemblerArm32Test, Vmstat) {
++  if (!kArmUsesThumb2) {
++    return;  // No VFP on the ARMv6 soft-float variant (the assembler refuses it).
++  }
+   GetAssembler()->vmstat();
+ 
+   const char* expected = "vmrs APSR_nzcv, FPSCR\n";
+@@ -860,6 +937,9 @@ TEST_F(AssemblerArm32Test, Vmstat) {
+ }
+ 
+ TEST_F(AssemblerArm32Test, ldrexd) {
++  if (!kArmUsesThumb2) {
++    return;  // ARMv6K: see AssemblerArm32V6KTest.
++  }
+   GetAssembler()->ldrexd(arm::R0, arm::R1, arm::R0);
+   GetAssembler()->ldrexd(arm::R0, arm::R1, arm::R1);
+   GetAssembler()->ldrexd(arm::R0, arm::R1, arm::R2);
+@@ -872,6 +952,9 @@ TEST_F(AssemblerArm32Test, ldrexd) {
+ }
+ 
+ TEST_F(AssemblerArm32Test, strexd) {
++  if (!kArmUsesThumb2) {
++    return;  // ARMv6K: see AssemblerArm32V6KTest.
++  }
+   GetAssembler()->strexd(arm::R9, arm::R0, arm::R1, arm::R0);
+   GetAssembler()->strexd(arm::R9, arm::R0, arm::R1, arm::R1);
+   GetAssembler()->strexd(arm::R9, arm::R0, arm::R1, arm::R2);
+@@ -884,6 +967,9 @@ TEST_F(AssemblerArm32Test, strexd) {
+ }
+ 
+ TEST_F(AssemblerArm32Test, rbit) {
++  if (!kArmUsesThumb2) {
++    return;  // No rbit on ARMv6.
++  }
+   T3Helper(&arm::Arm32Assembler::rbit, true, "rbit{cond} {reg1}, {reg2}", "rbit");
+ }
+ 
+@@ -899,4 +985,369 @@ TEST_F(AssemblerArm32Test, revsh) {
+   T3Helper(&arm::Arm32Assembler::revsh, true, "revsh{cond} {reg1}, {reg2}", "revsh");
+ }
+ 
++// ARMv6K exclusives (ldrexd/strexd): the ARM1136JF-S r1p2 runs them (phone probe), but GNU as
++// accepts them only with -march=armv6k.
++class AssemblerArm32V6KTest : public AssemblerArm32Test {
++ protected:
++  std::string GetAssemblerParameters() OVERRIDE {
++    if (!kArmUsesThumb2) {
++      return " -march=armv6k -mfloat-abi=soft";
++    }
++    return AssemblerArm32Test::GetAssemblerParameters();
++  }
++};
++
++TEST_F(AssemblerArm32V6KTest, ldrexd) {
++  GetAssembler()->ldrexd(arm::R0, arm::R1, arm::R0);
++  GetAssembler()->ldrexd(arm::R0, arm::R1, arm::R2);
++  GetAssembler()->clrex();
++  DriverStr("ldrexd r0, r1, [r0]\nldrexd r0, r1, [r2]\nclrex\n", "ldrexd_v6k");
++}
++
++TEST_F(AssemblerArm32V6KTest, strexd) {
++  GetAssembler()->strexd(arm::R9, arm::R0, arm::R1, arm::R0);
++  GetAssembler()->strexd(arm::R9, arm::R0, arm::R1, arm::R2);
++  DriverStr("strexd r9, r0, r1, [r0]\nstrexd r9, r0, r1, [r2]\n", "strexd_v6k");
++}
++
++// Fixed ARMv6 sequences, checked against GNU as -march=armv6 (ARMv6 build only).
++TEST_F(AssemblerArm32Test, Armv6Sequences) {
++  if (!kArmUsesThumb2) {
++    arm::Arm32Assembler* a = GetAssembler();
++    a->nop();
++    a->dmb(arm::ISH);
++    a->LoadImmediate(arm::R1, 0xffff1234);
++    a->LoadImmediate(arm::R2, 0x00ff00ff);
++    a->AddConstant(arm::R3, arm::R4, 0x10001);
++    a->AddConstant(arm::R3, arm::R4, -0x10001);
++    a->CmpConstant(arm::R5, -1);
++    a->CmpConstant(arm::R5, 0x00ff00ff);
++    a->mls(arm::R0, arm::R1, arm::R2, arm::R3);
++    a->LoadFromOffset(arm::kLoadWordPair, arm::R1, arm::R5, 8);
++    a->StoreToOffset(arm::kStoreWordPair, arm::R2, arm::R5, 0x400);
++    a->LoadFromOffset(arm::kLoadWordPair, arm::R2, arm::R5, 8);
++    const char* expected =
++        "mov r0, r0\n"
++        "mov ip, #0\n"
++        "mcr p15, 0, ip, c7, c10, 5\n"
++        "mvn r1, #0xcb\n"
++        "bic r1, r1, #0xed00\n"
++        "mov r2, #0xff\n"
++        "orr r2, r2, #0xff0000\n"
++        "add r3, r4, #1\n"
++        "add r3, r3, #0x10000\n"
++        "sub r3, r4, #1\n"
++        "sub r3, r3, #0x10000\n"
++        "cmn r5, #1\n"
++        "mov ip, #0xff\n"
++        "orr ip, ip, #0xff0000\n"
++        "cmp r5, ip\n"
++        "mul ip, r1, r2\n"
++        "sub r0, r3, ip\n"
++        "add ip, r5, #8\n"
++        "ldm ip, {r1, r2}\n"
++        "add ip, r5, #0x400\n"
++        "stm ip, {r2, r3}\n"
++        "ldrd r2, [r5, #8]\n";
++    DriverStr(expected, "armv6_sequences");
++  }
++}
++
++// Semantic tests of the ARMv6 mode, in every build (the mode is a constructor argument). A small
++// interpreter runs the data-processing instructions the ARMv6 macros emit.
++namespace {
++
++uint32_t Ror(uint32_t v, uint32_t n) {
++  n &= 31u;
++  return n == 0u ? v : (v >> n) | (v << (32u - n));
++}
++
++// Executes one instruction on `r`. Returns false for anything outside the subset.
++bool ExecuteArm(uint32_t insn, uint32_t* r) {
++  if ((insn >> 28) != 0xeu) {
++    return false;  // Only AL here.
++  }
++  if ((insn & 0x0fff0ff0u) == 0x06af0070u || (insn & 0x0fff0ff0u) == 0x06bf0070u ||
++      (insn & 0x0fff0ff0u) == 0x06ff0070u || (insn & 0x0fff0ff0u) == 0x06ef0070u) {
++    uint32_t rd = (insn >> 12) & 15u;
++    uint32_t v = r[insn & 15u];
++    switch ((insn >> 20) & 0xffu) {
++      case 0x6au: r[rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v))); break;
++      case 0x6bu: r[rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v))); break;
++      case 0x6eu: r[rd] = v & 0xffu; break;
++      default: r[rd] = v & 0xffffu; break;
++    }
++    return true;
++  }
++  if ((insn & 0x0fe000f0u) == 0x00000090u) {  // mul
++    r[(insn >> 16) & 15u] = r[insn & 15u] * r[(insn >> 8) & 15u];
++    return true;
++  }
++  if ((insn & 0x0c000000u) != 0u) {
++    return false;
++  }
++  uint32_t op2;
++  if ((insn & (1u << 25)) != 0u) {
++    op2 = Ror(insn & 0xffu, 2u * ((insn >> 8) & 15u));
++  } else {
++    if ((insn & 0x10u) != 0u) {
++      return false;  // Register-specified shift: not used.
++    }
++    uint32_t v = r[insn & 15u];
++    uint32_t amount = (insn >> 7) & 31u;
++    switch ((insn >> 5) & 3u) {
++      case 0: op2 = v << amount; break;
++      case 1: op2 = amount == 0u ? 0u : v >> amount; break;
++      case 2: op2 = static_cast<uint32_t>(static_cast<int32_t>(v) >> (amount == 0u ? 31u : amount));
++              break;
++      default: op2 = Ror(v, amount); if (amount == 0u) return false; break;
++    }
++  }
++  uint32_t rn = r[(insn >> 16) & 15u];
++  uint32_t* rd = &r[(insn >> 12) & 15u];
++  switch ((insn >> 21) & 15u) {
++    case 0: *rd = rn & op2; break;
++    case 1: *rd = rn ^ op2; break;
++    case 2: *rd = rn - op2; break;
++    case 3: *rd = op2 - rn; break;
++    case 4: *rd = rn + op2; break;
++    case 12: *rd = rn | op2; break;
++    case 13: *rd = op2; break;
++    case 14: *rd = rn & ~op2; break;
++    case 15: *rd = ~op2; break;
++    default: return false;  // Compares: not executed here.
++  }
++  return true;
++}
++
++class Arm32V6Semantics : public testing::Test {
++ protected:
++  Arm32V6Semantics() : pool_(), arena_(&pool_) {}
++
++  std::unique_ptr<arm::Arm32Assembler> NewAssembler() {
++    return std::unique_ptr<arm::Arm32Assembler>(
++        new (&arena_) arm::Arm32Assembler(&arena_, /* armv6 */ true));
++  }
++
++  // Assembles `emit` in ARMv6 mode (in an arena of its own, so that thousands of runs fit) and
++  // runs all of the code, starting from `regs`. Returns the instruction count.
++  template <typename F>
++  size_t RunCode(F emit, uint32_t* regs) {
++    ArenaAllocator arena(&pool_);
++    arm::Arm32Assembler a(&arena, /* armv6 */ true);
++    emit(&a);
++    return Run(&a, regs);
++  }
++
++  // Finalizes `a` and runs all of its code, starting from `regs`. Returns the instruction count.
++  size_t Run(arm::Arm32Assembler* a, uint32_t* regs) {
++    a->FinalizeCode();
++    if (a->CodeSize() == 0u) {
++      return 0u;  // For example AddConstant(r2, r2, 0).
++    }
++    std::vector<uint8_t> code(a->CodeSize());
++    MemoryRegion region(code.data(), code.size());
++    a->FinalizeInstructions(region);
++    for (size_t i = 0; i != code.size(); i += 4u) {
++      uint32_t insn;
++      memcpy(&insn, code.data() + i, 4u);
++      EXPECT_TRUE(ExecuteArm(insn, regs)) << std::hex << insn << " at " << i;
++    }
++    return code.size() / 4u;
++  }
++
++  ArenaPool pool_;
++  ArenaAllocator arena_;
++};
++
++std::vector<uint32_t> TestValues() {
++  std::vector<uint32_t> values = {0u, 1u, 0xffu, 0x100u, 0xffffu, 0x10000u, 0x7fffffffu,
++                                  0x80000000u, 0xffffffffu, 0x12345678u, 0x87654321u,
++                                  0xff0000ffu, 0x0ff00ff0u, 0xf000000fu, 0xaaaaaaaau,
++                                  0x55555555u, 0xfffffffeu, 0x00ffff00u, 0xc000003fu};
++  uint32_t x = 0x2545f491u;
++  for (int i = 0; i != 5000; ++i) {
++    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++    values.push_back(x);
++    values.push_back(x & 0xffffu);
++    values.push_back(x | 0xffff0000u);
++    values.push_back(x & 0xf0f0f0f0u);
++  }
++  return values;
++}
++
++}  // namespace
++
++TEST_F(Arm32V6Semantics, LoadImmediate) {
++  for (uint32_t value : TestValues()) {
++    uint32_t regs[16] = {};
++    regs[3] = 0xdeadbeefu;
++    size_t count = RunCode([value](arm::Arm32Assembler* a) {
++      a->LoadImmediate(arm::R3, static_cast<int32_t>(value));
++    }, regs);
++    ASSERT_EQ(value, regs[3]) << std::hex << value;
++    ASSERT_LE(count, 4u) << std::hex << value;
++  }
++}
++
++TEST_F(Arm32V6Semantics, AddConstant) {
++  for (uint32_t value : TestValues()) {
++    for (arm::Register rd : {arm::R0, arm::R2}) {
++      uint32_t regs[16] = {};
++      regs[2] = 0x13579bdfu;
++      regs[12] = 0x2468ace0u;
++      size_t count = RunCode([value, rd](arm::Arm32Assembler* a) {
++        a->AddConstant(rd, arm::R2, static_cast<int32_t>(value));
++      }, regs);
++      ASSERT_EQ(0x13579bdfu + value, regs[rd]) << std::hex << value;
++      ASSERT_EQ(0x2468ace0u, regs[12]) << "IP clobbered for " << std::hex << value;
++      ASSERT_LE(count, 4u) << std::hex << value;
++    }
++  }
++}
++
++TEST_F(Arm32V6Semantics, Bitfield) {
++  for (uint32_t lsb = 0; lsb != 32u; ++lsb) {
++    for (uint32_t width = 1; lsb + width <= 32u; ++width) {
++      for (uint32_t value : {0x12345678u, 0x87654321u, 0xffffffffu, 0x80000001u, 0u}) {
++        for (bool sign : {false, true}) {
++          for (arm::Register rn : {arm::R1, arm::R0}) {
++            uint32_t regs[16] = {};
++            regs[rn] = value;
++            RunCode([sign, rn, lsb, width](arm::Arm32Assembler* a) {
++              if (sign) {
++                a->sbfx(arm::R0, rn, lsb, width);
++              } else {
++                a->ubfx(arm::R0, rn, lsb, width);
++              }
++            }, regs);
++            uint32_t field = (width == 32u) ? value : (value >> lsb) & ((1u << width) - 1u);
++            if (sign && width != 32u && (field & (1u << (width - 1u))) != 0u) {
++              field |= ~((1u << width) - 1u);
++            }
++            ASSERT_EQ(field, regs[0]) << lsb << " " << width << " " << sign;
++          }
++        }
++      }
++    }
++  }
++}
++
++// Literal pools: loads far apart, so pools are emitted in line (with a branch around) and at
++// the end. Every ldr must reach a word holding its literal's value, and every pool must be
++// skipped by the branch in front of it.
++TEST_F(Arm32V6Semantics, LiteralPools) {
++  std::unique_ptr<arm::Arm32Assembler> a = NewAssembler();
++  std::vector<arm::Literal*> literals;
++  for (uint32_t i = 0; i != 40u; ++i) {
++    literals.push_back(static_cast<arm::ArmAssembler*>(a.get())->NewLiteral<uint32_t>(0xc0de0000u + i));
++  }
++  arm::Literal* wide = static_cast<arm::ArmAssembler*>(a.get())->NewLiteral<uint64_t>(
++      UINT64_C(0x1122334455667788));
++  std::vector<std::pair<uint32_t, uint32_t>> loads;  // (position, expected value)
++  size_t expected_adds = 0u;
++  for (uint32_t i = 0; i != 3000u; ++i) {
++    if (i % 7u == 0u) {
++      arm::Literal* lit = literals[(i / 7u) % literals.size()];
++      loads.push_back({a->CodeSize(), lit->GetValue<uint32_t>()});
++      a->LoadLiteral(arm::R0, lit);
++    } else if (i % 101u == 0u) {
++      loads.push_back({a->CodeSize(), 0x55667788u});
++      loads.push_back({a->CodeSize() + 4u, 0x11223344u});
++      a->LoadLiteral(arm::R2, arm::R3, wide);
++    } else {
++      a->add(arm::R1, arm::R1, arm::ShifterOperand(1));
++      ++expected_adds;
++    }
++  }
++  a->bx(arm::LR);
++  a->FinalizeCode();
++  EXPECT_GE(a->NumberOfLiteralPools(), 2u);
++  std::vector<uint8_t> code(a->CodeSize());
++  MemoryRegion region(code.data(), code.size());
++  a->FinalizeInstructions(region);
++  auto word_at = [&code](uint32_t pos) {
++    uint32_t w;
++    memcpy(&w, code.data() + pos, 4u);
++    return w;
++  };
++  for (const std::pair<uint32_t, uint32_t>& load : loads) {
++    // The ldr may have moved behind a pool emitted just before it.
++    uint32_t pos = load.first;
++    uint32_t insn = word_at(pos);
++    if ((insn & 0x0f000000u) == 0x0a000000u) {  // b over a pool: follow it.
++      pos = pos + 8u + (static_cast<uint32_t>(static_cast<int32_t>(insn << 8) >> 6));
++      insn = word_at(pos);
++    }
++    ASSERT_EQ(0xe51f0000u, insn & 0xff7f0000u) << std::hex << insn << " at " << pos;
++    uint32_t offset = insn & 0xfffu;
++    uint32_t target = (insn & (1u << 23)) != 0u ? pos + 8u + offset : pos + 8u - offset;
++    ASSERT_LT(target, code.size());
++    ASSERT_EQ(load.second, word_at(target)) << "ldr at " << pos;
++  }
++  // Execute the straight-line code: branches skip the pools, and r1 counts the adds.
++  uint32_t regs[16] = {};
++  size_t adds = 0;
++  for (uint32_t pc = 0; pc < code.size(); ) {
++    uint32_t insn = word_at(pc);
++    if ((insn & 0x0f000000u) == 0x0a000000u) {
++      pc = pc + 8u + (static_cast<uint32_t>(static_cast<int32_t>(insn << 8) >> 6));
++      continue;
++    }
++    if ((insn & 0xff7f0000u) == 0xe51f0000u) {
++      pc += 4u;
++      continue;
++    }
++    if (insn == 0xe12fff1eu) {  // bx lr
++      break;
++    }
++    ASSERT_TRUE(ExecuteArm(insn, regs)) << std::hex << insn << " at " << pc;
++    ++adds;
++    pc += 4u;
++  }
++  EXPECT_EQ(regs[1], adds);
++  EXPECT_EQ(expected_adds, adds);
++}
++
++// Jump table: the dispatch reads the table in line after `add pc, pc, disp`.
++TEST_F(Arm32V6Semantics, JumpTable) {
++  std::unique_ptr<arm::Arm32Assembler> a = NewAssembler();
++  Label targets[5];
++  std::vector<Label*> labels;
++  for (Label& l : targets) {
++    labels.push_back(&l);
++  }
++  arm::JumpTable* table = a->CreateJumpTable(std::move(labels), arm::R2);
++  a->CmpConstant(arm::R0, 4);
++  a->ldr(arm::R2, arm::Address(arm::R2, arm::R0, arm::Shift::LSL, 2));
++  a->EmitJumpTableDispatch(table, arm::R2);
++  uint32_t dispatch = a->CodeSize() - 4u - 5u * 4u;
++  std::vector<uint32_t> positions;
++  for (Label& l : targets) {
++    a->nop();
++    a->Bind(&l);
++    positions.push_back(a->CodeSize());
++    a->nop();
++  }
++  a->FinalizeCode();
++  std::vector<uint8_t> code(a->CodeSize());
++  MemoryRegion region(code.data(), code.size());
++  a->FinalizeInstructions(region);
++  auto word_at = [&code](uint32_t pos) {
++    uint32_t w;
++    memcpy(&w, code.data() + pos, 4u);
++    return w;
++  };
++  // add r2, pc, #imm: r2 = 0 + 8 + imm must be the table, which follows the dispatch.
++  uint32_t adr = word_at(0);
++  ASSERT_EQ(0xe28f2000u, adr & 0xfffff000u) << std::hex << adr;
++  uint32_t table_pos = 8u + Ror(adr & 0xffu, 2u * ((adr >> 8) & 15u));
++  ASSERT_EQ(0xe08ff002u, word_at(dispatch));  // add pc, pc, r2
++  ASSERT_EQ(dispatch + 4u, table_pos);
++  for (size_t i = 0; i != positions.size(); ++i) {
++    uint32_t entry = word_at(table_pos + 4u * i);
++    EXPECT_EQ(positions[i], dispatch + 8u + entry) << i;
++  }
++}
++
+ }  // namespace art

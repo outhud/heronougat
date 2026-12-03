@@ -28,7 +28,10 @@
 #      RELEASE=1 (RELEASE.md): the flashable boot image for the 2.5 MB boot partition: no gbguard (TESTGUARD=1 adds
 #        it back, for unattended RAM test boots of the release layout), no dev mode, no crumb watchdog; adbd, healthd
 #        and busybox from /system (ramdisk symlinks; make-images.sh copies them), no keymap payload, xz (ARM BCJ)
-#        ramdisk, hero.dir=heroart; fails if boot.img is larger than the partition (2621440 B).
+#        ramdisk, hero.dir=heroart, ro.hero.reboot_normal=1 (init.hero.rc sets the kernel's hero_reboot_normal: a plain
+#        restart boots the system, htc-hero cdd58c7; the cmdline is at boot.img v0's 512-byte limit); fails if
+#        boot.img is larger than the partition (2621440 B).
+#      HERO_DIR (RELEASE=1 test images): the SD directory instead of heroart, e.g. a candidate beside the installed one
 #      HERO_MOUNT: the hero-mount binary (tools/hero-mount/build.sh), required
 set -eu
 RELEASE=${RELEASE:-0}; TESTGUARD=${TESTGUARD:-0}; GUARD=1; [ "$RELEASE" = 1 ] && [ "$TESTGUARD" != 1 ] && GUARD=0
@@ -50,6 +53,10 @@ ln -s init "$R/init.gb"
 cp "$HERO_MOUNT" "$R/sbin/hero-mount"; chmod 755 "$R/sbin/hero-mount"
 cp "$HERE/ramdisk/init.hero.rc" "$HERE/ramdisk/fstab.hero" "$R/"
 cp "$HERE/ramdisk/hero-splash.sh" "$HERE/ramdisk/hero-input.sh" "$HERE/ramdisk/hero-zram.sh" "$HERE/ramdisk/hero-sensors.sh" "$HERE/ramdisk/hero-gps.sh" "$HERE/ramdisk/ueventd.hero.rc" "$R/"
+# BOOTSAMPLE=1 (development): the boot-time sampler (init.hero.rc starts it when ro.hero.bootsample=1)
+[ "${BOOTSAMPLE:-0}" = 1 ] && cp "$HERE/ramdisk/hero-bootsample.sh" "$R/"
+# PRELOAD=<file> (development): zygote preloads this class list (init.hero.rc bind-mounts it over the system one)
+[ -n "${PRELOAD:-}" ] && cp "$PRELOAD" "$R/hero-preloaded-classes"
 if [ "$RELEASE" = 1 ]; then
   # from /system once it is mounted (make-images.sh puts them there); the scripts above run after that
   for b in adbd healthd; do rm -f "$R/sbin/$b"; ln -s /system/bin/$b "$R/sbin/$b"; done
@@ -125,11 +132,13 @@ ro.hero.camera=1
 PROP
 # RELEASE: the release name in Settings > About (build number); default.prop is read before build.prop and the first
 # value of a ro.* property wins. HERO_VERSION comes from release/make-release.sh.
-[ "$RELEASE" = 1 ] && printf '%s\n' "ro.build.display.id=${HERO_VERSION:-HeroNougat dev}" "ro.hero.version=${HERO_VERSION:-HeroNougat dev}" >> "$R/default.prop"
+[ "$RELEASE" = 1 ] && printf '%s\n' "ro.build.display.id=${HERO_VERSION:-HeroNougat dev}" "ro.hero.version=${HERO_VERSION:-HeroNougat dev}" "ro.hero.reboot_normal=1" >> "$R/default.prop"
 # NOPERF=1: leave out the stage 6 drawing defaults (rgb565, drawtex, KMS gralloc) for a baseline boot;
 # read-only properties cannot be overridden by later lines (the first value wins)
 [ -n "${NOPERF:-}" ] && sed -i -e '/^ro.hero.rgb565=1$/d' -e '/^ro.hero.drawtex=1$/d' -e '/^ro.hardware.gralloc=herodrm$/d' "$R/default.prop"
 [ -n "${OC:-}" ] && echo "ro.hero.oc_max=$OC" >> "$R/default.prop"
+[ "${BOOTSAMPLE:-0}" = 1 ] && echo "ro.hero.bootsample=1" >> "$R/default.prop"
+[ -n "${PRELOAD:-}" ] && echo "ro.hero.preload_override=1" >> "$R/default.prop"
 # HWC=1 (stage 13h, HWC.md section 9): the GPU composer (gralloc.herohw3d replaces gralloc.herodrm: the same KMS
 # framebuffer HAL plus the msm_hw3d pool), before PROPS so that an A/B boot can still override these keys
 if [ "$HWC" = 1 ]; then
@@ -209,11 +218,13 @@ else gzip -9n "$O/ramdisk.cpio"; fi	# (the release ramdisk is xz under the same 
 # firmware_class.path (stage 9, D89): the kernel loads ti-connectivity/wl1251-fw.bin from the system image
 # (make-images.sh copies it there; Android has no /lib/firmware). leds_hero_microp.light=1 (stage 10, D90): the
 # microP light sensor (opt-in in htc-hero's driver) for the sensors HAL.
-CMD="$([ "$GUARD" = 1 ] && printf 'rdinit=/gbguard ')printk.devkmsg=on no_console_suspend=1 panic=1 nohz=off$([ -n "${HRT:-}" ] || printf ' highres=off')$([ "$RELEASE" = 1 ] || printf ' hero_crumb.wdog=20') hero_battery.smem_cable=1 androidboot.hardware=hero androidboot.selinux=permissive$([ "$GUARD" = 1 ] && printf ' gbguard.life=%s' "${LIFE:-1800}")$([ "$RELEASE" = 1 ] && printf ' hero.dir=heroart') hero_clk.ebi1_min_khz=${EBI1_MIN_KHZ:-160000} firmware_class.path=/system/etc/firmware leds_hero_microp.light=1 smd_tty.enable=1 msm7k_audio.enable=1 leds_hero_microp.jack=1${DEVSYS-" hero.devsys=1"}${OC:+ hero_acpu.oc_khz=$OC}$([ "$HWC" != 1 ] || printf ' msm_hw3d.pool_kb=%s msm_hw3d.pool_smi_kb=%s androidboot.hero.hwc_pool_kb=%s androidboot.hero.hwc_smi_kb=%s' "${HWC_POOL_KB:-6144}" "${HWC_SMI_KB:-4096}" "${HWC_POOL_KB:-6144}" "${HWC_SMI_KB:-4096}")${EXTRA:+ $EXTRA}"
+CMD="$([ "$GUARD" = 1 ] && printf 'rdinit=/gbguard ')printk.devkmsg=on no_console_suspend=1 panic=1 nohz=off$([ -n "${HRT:-}" ] || printf ' highres=off')$([ "$RELEASE" = 1 ] || printf ' hero_crumb.wdog=20') hero_battery.smem_cable=1 androidboot.hardware=hero androidboot.selinux=permissive$([ "$GUARD" = 1 ] && printf ' gbguard.life=%s' "${LIFE:-1800}")$([ "$RELEASE" = 1 ] && printf ' hero.dir=%s' "${HERO_DIR:-heroart}") hero_clk.ebi1_min_khz=${EBI1_MIN_KHZ:-160000} firmware_class.path=/system/etc/firmware leds_hero_microp.light=1 smd_tty.enable=1 msm7k_audio.enable=1 leds_hero_microp.jack=1${DEVSYS-" hero.devsys=1"}${OC:+ hero_acpu.oc_khz=$OC}$([ "$HWC" != 1 ] || printf ' msm_hw3d.pool_kb=%s msm_hw3d.pool_smi_kb=%s androidboot.hero.hwc_pool_kb=%s androidboot.hero.hwc_smi_kb=%s' "${HWC_POOL_KB:-6144}" "${HWC_SMI_KB:-4096}" "${HWC_POOL_KB:-6144}" "${HWC_SMI_KB:-4096}")${EXTRA:+ $EXTRA}"
 echo "$CMD" > "$O/cmdline.txt"
 # RELEASE: no DTB rng-seed (pack.py would give every user the same credited seed); hero-mount credits the phone's
 # own <dir>/random-seed instead (made by the installer, renewed every boot)
+rm -f "$O/boot.img"
 HERO_RNG_SEED=$([ "$RELEASE" = 1 ] && echo 0 || echo 1) python3 -I "$HERE/tools/pack.py" "$KB" "$O/ramdisk.cpio.gz" "$O/boot.img" "$CMD" | tail -2
+[ -s "$O/boot.img" ] || { echo "pack.py made no boot.img" >&2; exit 1; }
 ls -l "$O/ramdisk.cpio.gz" "$O/boot.img"; sha256sum "$O/boot.img"
 if [ "$RELEASE" = 1 ]; then n=$(stat -c%s "$O/boot.img")
   [ "$n" -le 2621440 ] || { echo "RELEASE: boot.img is $n B, more than the 2621440-B boot partition" >&2; exit 1; }

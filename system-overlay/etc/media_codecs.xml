@@ -1,8 +1,30 @@
 <?xml version="1.0" encoding="utf-8" ?>
-<!-- hero-art stage 12 (D92): Google's software codecs (the Hero has no usable hardware codecs on this kernel). Without
-     this file MediaCodecList is empty and no ringtone/notification can be decoded (s12-a2). Audio and telephony
-     codecs only; video decoders are not in the product yet. -->
+<!-- hero-art stage 12 (D92): Google's software codecs. Without this file MediaCodecList is empty and no
+     ringtone/notification can be decoded (s12-a2). Audio and telephony codecs, and (1.0-beta4) Google's MPEG-4 and
+     H.263 video decoders (libstagefright_soft_mpeg4dec; entries as AOSP's media_codecs_google_video.xml). The
+     software H.264 (libavc), HEVC and VPx decoders are not in the product: libavc needs ARMv7 (dmb).
+     The ADSP hardware codecs (media_codecs_hero_dec.xml, media_codecs_hero_enc.xml: VIDEO-DEC.md, VIDEO-ENC.md)
+     need HTC's OMX libraries from the user's phone, which the installer does not copy yet: not included. -->
 <MediaCodecs>
     <Include href="media_codecs_google_audio.xml" />
     <Include href="media_codecs_google_telephony.xml" />
+    <Decoders>
+        <MediaCodec name="OMX.google.mpeg4.decoder" type="video/mp4v-es">
+            <!-- profiles and levels:  ProfileSimple : Level3 -->
+            <Limit name="size" min="2x2" max="352x288" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="12-11880" />
+            <Limit name="bitrate" range="1-384000" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <MediaCodec name="OMX.google.h263.decoder" type="video/3gpp">
+            <!-- profiles and levels:  ProfileBaseline : Level30, ProfileBaseline : Level45
+                    ProfileISWV2 : Level30, ProfileISWV2 : Level45 -->
+            <Limit name="size" min="2x2" max="352x288" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="bitrate" range="1-384000" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+    </Decoders>
 </MediaCodecs>

@@ -16,7 +16,11 @@
  * Pictures: the main image in /dev/pmem_camera and a 512x384 thumbnail in /dev/pmem_adsp, then the blob's JPEG
  * JPEG: the blob's encoder on the ADSP's JPEG task when /dev/adsp/JPEGTASK is there (kernel hero_adspdev), else
  * libjpeg-turbo here (the blob's software encoder is ARMv7 NEON). No autofocus (the actuator does not answer on this phone, CAMERA.md), no flash
- * (the Hero has none), no zoom, no video recording.
+ * (the Hero has none), no zoom.
+ * Video recording (VIDEO-ENC.md): the preview runs at the video size (352x288 or 176x144, set by the recorder through
+ * the preview size) and each preview frame is also copied into one of NREC slots of a camera memory and handed out
+ * as CAMERA_MSG_VIDEO_FRAME (data_timestamp callback, YUV420SP) until the recorder releases it; a frame that finds
+ * no free slot is dropped. The encoder (the ADSP's, through libstagefrighthw) copies it into its own pmem buffer.
  */
 #define LOG_TAG "camera.hero"
 #include <errno.h>
@@ -79,6 +83,7 @@ struct camera_size_type { int width, height; };
 typedef uint8_t jpeg_event_t;
 
 #define NBUF		4
+#define NREC		6	/* video frames the recorder may hold at once */
 #define THUMB_W		512
 #define THUMB_H		384
 
@@ -151,6 +156,17 @@ struct HeroCamera {
 	pthread_mutex_t jlock = PTHREAD_MUTEX_INITIALIZER;
 	pthread_cond_t jcond = PTHREAD_COND_INITIALIZER;
 	String8 picture_sizes;
+	/* recording */
+	volatile bool recording = false;
+	camera_memory_t *rec_mem = nullptr;
+	size_t rec_sz = 0;
+	bool rec_busy[NREC] = {};
+	unsigned rec_frames = 0, rec_dropped = 0;
+	/* rec_mem/rec_busy are guarded by rlock, not plock: the video callback must run without the HAL's locks held
+	 * (it takes CameraClient's lock, which releaseRecordingFrame holds while it calls into the HAL: a deadlock after
+	 * three frames in venc-k9); rec_cb counts callbacks in flight, so stop_recording does not free rec_mem under one */
+	pthread_mutex_t rlock = PTHREAD_MUTEX_INITIALIZER;
+	int rec_cb = 0;
 };
 
 static HeroCamera *gCam;	/* the blob's callbacks carry no user pointer; one camera, opened once at a time */
@@ -257,6 +273,7 @@ static void nv21_to_rgb565(const uint8_t *src, int w, int h, uint16_t *dst, int 
 enum { CVT_CPU, CVT_PPP, CVT_PPP_COPY };
 enum { SCREEN_W = 480, SCREEN_H = 320 };	/* the Hero's 320x480 panel, landscape (the sensor's orientation) */
 static int window_geometry(HeroCamera *c);
+static void stop_recording_locked(HeroCamera *c);
 static const char *const cvt_name[] = { "NV21->RGB565", "PPP", "PPP+copy" };
 
 static int ppp_blit(HeroCamera *c, const uint8_t *src, int dfd, int dpitch_px)
@@ -400,6 +417,32 @@ static void on_frame(struct msm_frame *f)
 			m->release(m);
 	}
 	pthread_mutex_unlock(&c->plock);
+	pthread_mutex_lock(&c->rlock);
+	if (c->recording && c->rec_mem && c->data_ts_cb && (c->msgs & CAMERA_MSG_VIDEO_FRAME)) {
+		int i;
+
+		for (i = 0; i < NREC && c->rec_busy[i]; i++)
+			;
+		if (i < NREC) {
+			struct timespec t;
+			uint8_t *dst = (uint8_t *)c->rec_mem->data + c->rec_sz * i;
+			camera_data_timestamp_callback cb = c->data_ts_cb;
+			camera_memory_t *mem = c->rec_mem;
+
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			memcpy(dst, src, (size_t)c->pw * c->ph * 3 / 2);
+			c->rec_busy[i] = true;
+			c->rec_frames++;
+			c->rec_cb++;
+			pthread_mutex_unlock(&c->rlock);
+			cb((int64_t)t.tv_sec * 1000000000LL + t.tv_nsec, CAMERA_MSG_VIDEO_FRAME, mem, i, c->user);
+			pthread_mutex_lock(&c->rlock);
+			c->rec_cb--;
+		} else {
+			c->rec_dropped++;
+		}
+	}
+	pthread_mutex_unlock(&c->rlock);
 }
 
 static void on_jpeg_fragment(uint8_t *p, uint32_t n)
@@ -557,6 +600,7 @@ static void stop_preview_locked(HeroCamera *c, bool prepare_snapshot)
 
 	if (!c->previewing)
 		return;
+	stop_recording_locked(c);
 	if (prepare_snapshot)
 		ctrl(c, CAMERA_PREPARE_SNAPSHOT, nullptr, 0, 1000);
 	c->frames_on = false;
@@ -787,7 +831,7 @@ static void init_parameters(HeroCamera *c)
 	/* 640x480 (s15-c6: 5.7 fps in a dim room, light-limited) and the screen's 480x320; no 320x240: LegacyCamera
 	 * takes the 4:3 size nearest the screen height, which was 320x240, upscaled and soft on the 320x480 panel */
 	p.setPreviewSize(640, 480);
-	p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES, "640x480,480x320");
+	p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES, "640x480,480x320,352x288,176x144");
 	p.setPreviewFormat(CameraParameters::PIXEL_FORMAT_YUV420SP);
 	p.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FORMATS, CameraParameters::PIXEL_FORMAT_YUV420SP);
 	p.setPreviewFrameRate(15);
@@ -828,8 +872,8 @@ static void init_parameters(HeroCamera *c)
 	p.set(CameraParameters::KEY_EXPOSURE_COMPENSATION_STEP, "0");
 	p.set(CameraParameters::KEY_ZOOM_SUPPORTED, "false");	/* jpeglib.h defines FALSE */
 	p.set(CameraParameters::KEY_VIDEO_SNAPSHOT_SUPPORTED, "false");
-	/* Recording is not implemented (start_recording fails), but stagefright's CameraSource reads this key before it gets
-	 * there and passes it to strcmp unchecked: without it mediaserver crashed on a NULL pointer (s16-f1, record button). */
+	/* Video frames are NV21 preview frames (no separate video size: the recorder sets the preview size). stagefright's
+	 * CameraSource passes this key to strcmp unchecked (mediaserver crashed without it, s16-f1). */
 	p.set(CameraParameters::KEY_VIDEO_FRAME_FORMAT, CameraParameters::PIXEL_FORMAT_YUV420SP);
 	p.set(CameraParameters::KEY_ROTATION, "0");
 }
@@ -908,10 +952,78 @@ static void stop_preview(camera_device *d)
 
 static int preview_enabled(camera_device *d) { return CAM(d)->previewing; }
 static int store_meta_data_in_buffers(camera_device *, int enable) { return enable ? -EINVAL : 0; }
-static int start_recording(camera_device *) { return -EINVAL; }
-static void stop_recording(camera_device *) { }
-static int recording_enabled(camera_device *) { return 0; }
-static void release_recording_frame(camera_device *, const void *) { }
+static int start_recording(camera_device *d)
+{
+	HeroCamera *c = CAM(d);
+	int rc = 0;
+
+	pthread_mutex_lock(&c->lock);
+	if (!c->previewing || !c->get_memory || !c->data_ts_cb) {
+		rc = -EINVAL;
+	} else if (!c->recording) {
+		pthread_mutex_lock(&c->rlock);
+		c->rec_sz = (size_t)c->pw * c->ph * 3 / 2;
+		c->rec_mem = c->get_memory(-1, c->rec_sz, NREC, c->user);
+		if (!c->rec_mem || !c->rec_mem->data) {
+			if (c->rec_mem)
+				c->rec_mem->release(c->rec_mem);
+			c->rec_mem = nullptr;
+			rc = -ENOMEM;
+		} else {
+			memset(c->rec_busy, 0, sizeof(c->rec_busy));
+			c->rec_frames = c->rec_dropped = 0;
+			c->recording = true;
+			ALOGI("recording %dx%d started", c->pw, c->ph);
+		}
+		pthread_mutex_unlock(&c->rlock);
+	}
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+static void stop_recording_locked(HeroCamera *c)
+{
+	if (!c->recording)
+		return;
+	pthread_mutex_lock(&c->rlock);
+	c->recording = false;
+	while (c->rec_cb) {	/* a video callback in flight still uses rec_mem */
+		pthread_mutex_unlock(&c->rlock);
+		usleep(2000);
+		pthread_mutex_lock(&c->rlock);
+	}
+	if (c->rec_mem)
+		c->rec_mem->release(c->rec_mem);	/* the recorder's references keep the memory until it lets go */
+	c->rec_mem = nullptr;
+	pthread_mutex_unlock(&c->rlock);
+	ALOGI("recording stopped: %u frames, %u dropped (no free slot)", c->rec_frames, c->rec_dropped);
+}
+
+static void stop_recording(camera_device *d)
+{
+	HeroCamera *c = CAM(d);
+
+	pthread_mutex_lock(&c->lock);
+	stop_recording_locked(c);
+	pthread_mutex_unlock(&c->lock);
+}
+
+static int recording_enabled(camera_device *d) { return CAM(d)->recording; }
+
+static void release_recording_frame(camera_device *d, const void *opaque)
+{
+	HeroCamera *c = CAM(d);
+
+	pthread_mutex_lock(&c->rlock);
+	if (c->rec_mem && c->rec_sz) {
+		uintptr_t off = (uintptr_t)opaque - (uintptr_t)c->rec_mem->data;
+		size_t i = off / c->rec_sz;
+
+		if ((uintptr_t)opaque >= (uintptr_t)c->rec_mem->data && i < NREC)
+			c->rec_busy[i] = false;
+	}
+	pthread_mutex_unlock(&c->rlock);
+}
 
 static int auto_focus(camera_device *d)
 {
@@ -959,7 +1071,7 @@ static int set_parameters(camera_device *d, const char *s)
 	p.getPictureSize(&w, &h);
 	/* An unsupported size keeps the current one instead of failing the whole call: LegacyCamera's video mode asks for
 	 * a 352x288 preview and a 2592x1952 snapshot and does not handle a setParameters error (the app crashed,
-	 * s16-f1). Video recording itself is not implemented (start_recording fails; the app reports that). */
+	 * s16-f1). A new preview size while the preview runs (the recorder switching to the video size) restarts it. */
 	pthread_mutex_lock(&c->lock);
 	if (!size_in_list(c->params.get(CameraParameters::KEY_SUPPORTED_PREVIEW_SIZES), pw, ph)) {
 		ALOGW("preview size %dx%d not supported: keeping the current one", pw, ph);
@@ -969,8 +1081,14 @@ static int set_parameters(camera_device *d, const char *s)
 		ALOGW("picture size %dx%d not supported: keeping the current one", w, h);
 		c->params.getPictureSize(&w, &h);
 	}
+	bool restart = c->previewing && !c->snapping && (pw != c->pw || ph != c->ph);
+
+	if (restart)
+		stop_preview_locked(c, false);
 	c->params.setPreviewSize(pw, ph);
 	c->params.setPictureSize(w, h);
+	if (restart && start_preview_locked(c))
+		ALOGE("preview restart at %dx%d failed", pw, ph);
 	if (p.get(CameraParameters::KEY_JPEG_QUALITY))
 		c->params.set(CameraParameters::KEY_JPEG_QUALITY, p.get(CameraParameters::KEY_JPEG_QUALITY));
 	if (p.get(CameraParameters::KEY_JPEG_THUMBNAIL_QUALITY))

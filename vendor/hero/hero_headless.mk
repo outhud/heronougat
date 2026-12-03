@@ -120,7 +120,8 @@ PRODUCT_PACKAGES += \
     MmsService
 
 # Sound: audio.primary.hero (tinyalsa on the MSM7K ADSP card), the tinyalsa tools, the Nougat sound set, and Google's
-# software audio codecs (core_minimal has none). audio_policy.conf and media_codecs.xml are in system-overlay.
+# software audio codecs (core_minimal has none), plus its MPEG-4/H.263 video decoder (1.0-beta4). audio_policy.conf
+# and media_codecs.xml are in system-overlay.
 PRODUCT_PACKAGES += \
     audio.primary.hero \
     tinyplay \
@@ -141,7 +142,8 @@ PRODUCT_PACKAGES += \
     libstagefright_soft_mp3dec \
     libstagefright_soft_opusdec \
     libstagefright_soft_rawdec \
-    libstagefright_soft_vorbisdec
+    libstagefright_soft_vorbisdec \
+    libstagefright_soft_mpeg4dec
 PRODUCT_COPY_FILES += \
     frameworks/av/media/libstagefright/data/media_codecs_google_audio.xml:system/etc/media_codecs_google_audio.xml \
     frameworks/av/media/libstagefright/data/media_codecs_google_telephony.xml:system/etc/media_codecs_google_telephony.xml

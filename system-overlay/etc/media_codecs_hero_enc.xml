@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- hero-art (VIDEO-ENC.md): the ADSP video encoder (HTC's libOmxVidEnc.so through libstagefrighthw, vendor/hero
+     omx-hero). The component encodes from and into its own /dev/pmem_adsp buffers (the DSP needs physically
+     contiguous memory), so ACodec must let it allocate on both ports. Sizes and bit rates as the stock ROM's
+     build.prop (ro.media.enc.vid.*: 176x144 to 352x288, 64 to 800 kbit/s). -->
+<Included>
+    <Encoders>
+        <MediaCodec name="OMX.qcom.video.encoder.mpeg4" type="video/mp4v-es">
+            <Quirk name="requires-allocate-on-input-ports" />
+            <Quirk name="requires-allocate-on-output-ports" />
+            <Limit name="size" min="96x96" max="352x288" />
+            <Limit name="alignment" value="16x16" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-11880" />
+            <Limit name="bitrate" range="1-800000" />
+        </MediaCodec>
+        <MediaCodec name="OMX.qcom.video.encoder.h263" type="video/3gpp">
+            <Quirk name="requires-allocate-on-input-ports" />
+            <Quirk name="requires-allocate-on-output-ports" />
+            <Limit name="size" min="96x96" max="352x288" />
+            <Limit name="alignment" value="16x16" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-11880" />
+            <Limit name="bitrate" range="1-800000" />
+        </MediaCodec>
+    </Encoders>
+</Included>

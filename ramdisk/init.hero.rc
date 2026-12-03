@@ -25,6 +25,28 @@ on fs
     exec u:r:su:s0 root root -- /sbin/hero-mount
     mount_all /fstab.hero
 
+# Development boots made with BOOTSAMPLE=1 (make-boot.sh): a 1 Hz CPU/disk/process sampler into /dev for the boot-time
+# work (ramdisk/hero-bootsample.sh). Release images have neither the property nor the script.
+service hero-bootsample /sbin/busybox sh /hero-bootsample.sh 300
+    user root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+on post-fs && property:ro.hero.bootsample=1
+    start hero-bootsample
+
+# Development images made with PRELOAD=<file> (make-boot.sh): zygote preloads that class list instead of
+# /system/etc/preloaded-classes (boot-time work: the stock list is 4158 classes, 24 s of zygote's start).
+on post-fs && property:ro.hero.preload_override=1
+    mount none /hero-preloaded-classes /system/etc/preloaded-classes bind
+
+# Development (boot-time work): read-ahead of the system and data loop devices in KB (kernel default 128), set by a
+# default.prop line ro.hero.loop_ra_kb=N (boot-variant.sh PROPS).
+on post-fs && property:ro.hero.loop_ra_kb=*
+    write /sys/block/loop0/queue/read_ahead_kb ${ro.hero.loop_ra_kb}
+    write /sys/block/loop1/queue/read_ahead_kb ${ro.hero.loop_ra_kb}
+
 on post-fs
     # The minimal system image may lack framework keymaps; provide the validated RAM payload.
     exec u:r:su:s0 root root -- /sbin/busybox sh /hero-input.sh
@@ -97,6 +119,11 @@ on boot && property:ro.hero.oc_max=*
 
 on property:sys.boot_completed=1
     write /dev/kmsg "hero: sys.boot_completed=1"
+
+# Release images (make-boot.sh RELEASE=1): a plain restart (power menu, `adb reboot`) boots the system again instead
+# of stopping in HBOOT fastboot (htc-hero cdd58c7; the kernel's default stays fastboot for development boots).
+on boot && property:ro.hero.reboot_normal=1
+    write /sys/module/kernel/parameters/hero_reboot_normal 1
 
 # Once Android's display server runs, take the kernel console off the framebuffer: fbcon redraws its text
 # over SurfaceFlinger's frames with every kernel message (s5-boot12: the photo showed the console, not the

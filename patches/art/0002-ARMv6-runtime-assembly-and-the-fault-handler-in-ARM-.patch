@@ -1,7 +1,7 @@
 From 5e9d8c029841b423ec700f2eb72894093c3581cc Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:37:00 +0000
-Subject: [PATCH 2/7] ARMv6: runtime assembly and the fault handler in ARM
+Subject: [PATCH 02/10] ARMv6: runtime assembly and the fault handler in ARM
  state
 
 * ARMv6: runtime assembly in ARM state, ARMv6, soft float

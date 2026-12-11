@@ -10,8 +10,11 @@
  *   acoustic  AudioPara4.csv   -> /system/etc/firmware/msm7k_acoustic.bin             (CSV -> SMEM table)
  *   camera    liboemcamera.so  -> /system/lib/liboemcamera.so                         (un-prelinked)
  *   gpu       libGLES_qcom.so  -> /system/lib/herohwc/libGLES_qcom.so                 (composer patches)
+ *   video-*   libOmxCore.so, libmm-adspsvc.so, libOmxH264Dec.so, libOmxVidEnc.so -> /system/lib/ (as is)
+ *             libOmxMpeg4Dec.so -> /system/lib/libOmxMpeg4Dec.so                     (text relocations allowed)
+ *             (the ADSP video decoders and encoder, VIDEO-DEC.md, VIDEO-ENC.md; 1.0-beta5)
  *
- * Host test modes (stage6/tests/vendor/run.sh): hero-vendor --convert acoustic|camera|gpu IN OUT [POOL SMI],
+ * Host test modes (stage6/tests/vendor/run.sh): hero-vendor --convert acoustic|camera|gpu|textrel IN OUT [POOL SMI],
  * hero-vendor --sha256 FILE. The conversions are byte-identical to stage6/tools/unprelink.py and
  * stage6/hal/hwc-hero/patch-blob.py, and to the table libhtc_acoustic writes into SMEM on stock.
  */
@@ -379,12 +382,48 @@ static int known_hash(const char *list, const char *name, const char *hex)
 	return 0;
 }
 
-enum { K_COPY, K_ACOUSTIC, K_CAMERA, K_GPU };
+/* HTC's libOmxMpeg4Dec.so has DT_TEXTREL (R_ARM_RELATIVE relocations in its read-only segment), which Nougat's
+ * linker refuses: make the first LOAD segment writable and turn DT_TEXTREL into DT_DEBUG (stage6/tools/textrel-fix.py,
+ * byte-identical). */
+static int conv_textrel(const struct buf *in, struct buf *out, const char **why)
+{
+	const uint8_t *d = in->p;
+	if (in->n < 52 || memcmp(d, "\177ELF\1\1", 6) || rd16(d + 16) != 3 || rd16(d + 18) != 40) { *why = "not an ARM shared object"; return -1; }
+	uint32_t phoff = rd32(d + 28); unsigned phentsize = rd16(d + 42), phnum = rd16(d + 44);
+	if (phoff + (uint64_t)phnum * phentsize > in->n) { *why = "bad program headers"; return -1; }
+	long ro = -1; uint32_t doff = 0, dsz = 0;
+	for (unsigned i = 0; i < phnum; i++) {
+		const uint8_t *ph = d + phoff + i * phentsize;
+		if (rd32(ph) == 1 && ro < 0) ro = phoff + i * phentsize;
+		if (rd32(ph) == 2) { doff = rd32(ph + 4); dsz = rd32(ph + 16); }
+	}
+	if (ro < 0 || !dsz || doff + (uint64_t)dsz > in->n) { *why = "no LOAD/DYNAMIC segment"; return -1; }
+	long tr = -1; int n = 0;
+	for (uint32_t o = doff; o + 8 <= doff + dsz; o += 8) {
+		int32_t tag = (int32_t)rd32(d + o);
+		if (!tag) break;
+		if (tag == 22) { tr = o; n++; }
+	}
+	if (n != 1) { *why = "expected exactly one DT_TEXTREL"; return -1; }
+	out->p = malloc(in->n);
+	if (!out->p) { *why = "out of memory"; return -1; }
+	memcpy(out->p, d, in->n); out->n = in->n;
+	wr32(out->p + ro + 24, rd32(d + ro + 24) | 2);	/* p_flags |= PF_W */
+	wr32(out->p + tr, 21);				/* DT_TEXTREL -> DT_DEBUG */
+	return 0;
+}
+
+enum { K_COPY, K_ACOUSTIC, K_CAMERA, K_GPU, K_TEXTREL };
 static const struct item { const char *name, *raw, *out, *target; int kind; } ITEMS[] = {
 	{ "wifi", "Fw1251r1c.bin", "wl1251-fw.bin", "/system/etc/firmware/ti-connectivity/wl1251-fw.bin", K_COPY },
 	{ "acoustic", "AudioPara4.csv", "msm7k_acoustic.bin", "/system/etc/firmware/msm7k_acoustic.bin", K_ACOUSTIC },
 	{ "camera", "liboemcamera.so", "liboemcamera.so", "/system/lib/liboemcamera.so", K_CAMERA },
 	{ "gpu", "libGLES_qcom.so", "libGLES_qcom.so", "/system/lib/herohwc/libGLES_qcom.so", K_GPU },
+	{ "video-core", "libOmxCore.so", "libOmxCore.so", "/system/lib/libOmxCore.so", K_COPY },
+	{ "video-adsp", "libmm-adspsvc.so", "libmm-adspsvc.so", "/system/lib/libmm-adspsvc.so", K_COPY },
+	{ "video-h264", "libOmxH264Dec.so", "libOmxH264Dec.so", "/system/lib/libOmxH264Dec.so", K_COPY },
+	{ "video-mpeg4", "libOmxMpeg4Dec.so", "libOmxMpeg4Dec.so", "/system/lib/libOmxMpeg4Dec.so", K_TEXTREL },
+	{ "video-enc", "libOmxVidEnc.so", "libOmxVidEnc.so", "/system/lib/libOmxVidEnc.so", K_COPY },
 };
 
 static int convert(int kind, const struct buf *in, struct buf *out, uint32_t pool, uint32_t smi, const char **why)
@@ -405,6 +444,7 @@ static int convert(int kind, const struct buf *in, struct buf *out, uint32_t poo
 	}
 	case K_CAMERA: return conv_unprelink(in, out, why);
 	case K_GPU: return conv_gles(in, out, pool, smi, why);
+	case K_TEXTREL: return conv_textrel(in, out, why);
 	}
 	*why = "unknown kind";
 	return -1;
@@ -484,6 +524,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[2], "acoustic")) kind = K_ACOUSTIC;
 		else if (!strcmp(argv[2], "camera")) kind = K_CAMERA;
 		else if (!strcmp(argv[2], "gpu")) kind = K_GPU;
+		else if (!strcmp(argv[2], "textrel")) kind = K_TEXTREL;
 		else { fprintf(stderr, "unknown kind %s\n", argv[2]); return 2; }
 		uint32_t pool = argc > 5 ? strtoul(argv[5], NULL, 0) : 0, smi = argc > 6 ? strtoul(argv[6], NULL, 0) : 0;
 		if (read_file(argv[3], &in) < 0) { perror(argv[3]); return 1; }
@@ -492,6 +533,6 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (argc == 1) return run_phone();
-	fprintf(stderr, "usage: hero-vendor | hero-vendor --convert acoustic|camera|gpu IN OUT [POOL SMI] | hero-vendor --sha256 FILE\n");
+	fprintf(stderr, "usage: hero-vendor | hero-vendor --convert acoustic|camera|gpu|textrel IN OUT [POOL SMI] | hero-vendor --sha256 FILE\n");
 	return 2;
 }

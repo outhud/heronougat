@@ -11,7 +11,7 @@
 #   USERDATA_MB defaults to 1024. KMOD=<kernel m4build/<id> dir>: its loadable modules into /system/lib/modules
 #   and /system/etc/init/hero-modules.rc, which loads them in dependency order at post-fs (release kernels).
 set -eu
-if [ "${RELEASE:-0}" = 1 ]; then WL1251_FW=; ACOUSTIC=; OEMCAMERA=; HWC_GLES=; USERDATA_MB=${USERDATA_MB:-1024}; fi
+if [ "${RELEASE:-0}" = 1 ]; then WL1251_FW=; ACOUSTIC=; OEMCAMERA=; HWC_GLES=; OMXVIDEO=; USERDATA_MB=${USERDATA_MB:-1024}; fi
 HERE=$(cd "$(dirname "$0")" && pwd); AOSP=$(readlink -f "${AOSP:?set AOSP to the android-7.1.2_r39 tree}")
 P=$AOSP/out/target/product/generic_armv6; O=$(readlink -m "${OUTDIR:-$AOSP/out/hero-stage6/sd}"); S=$O/system	# OUTDIR: under aosp/ (docker)
 BOOT=$(readlink -f "${BOOT:-$AOSP/out/hero-stage5/bootimg}")
@@ -52,6 +52,15 @@ if [ -n "$HG" ] && [ -f "$HG" ]; then mkdir -p "$S/lib/herohwc"
   python3 -I "$HERE/vendor/hero/hwc-hero/patch-blob.py" "$HG" "$S/lib/herohwc/libGLES_qcom.so" uid direct565 \
     reserve=$(printf '%#x' $(( ${HWC_POOL_KB:-6144} * 1024 ))) smireserve=$(printf '%#x' $(( ${HWC_SMI_KB:-4096} * 1024 ))) | tail -1
   chmod 644 "$S/lib/herohwc/libGLES_qcom.so"; fi
+# 1.0-beta5 (VIDEO-DEC.md, VIDEO-ENC.md): HTC's OMX video components and their ADSP glue from the stock ROM (never
+# committed), loaded by libstagefrighthw (vendor/hero omx-hero): libOmxCore, libmm-adspsvc, libOmxH264Dec, libOmxVidEnc
+# as they are, libOmxMpeg4Dec with its text relocations allowed (tools/textrel-fix.py; hero-vendor does the same on a
+# release phone). OMXVIDEO="" leaves them out (Google's software MPEG-4/H.263 decoder remains).
+OV=${OMXVIDEO-}
+if [ -n "$OV" ] && [ -f "$OV/libOmxCore.so" ]; then
+  for f in libOmxCore.so libmm-adspsvc.so libOmxH264Dec.so libOmxVidEnc.so; do cp "$OV/$f" "$S/lib/$f"; done
+  python3 -I "$HERE/tools/textrel-fix.py" "$OV/libOmxMpeg4Dec.so" "$S/lib/libOmxMpeg4Dec.so" | tail -1
+  chmod 644 "$S"/lib/libOmx*.so "$S/lib/libmm-adspsvc.so"; echo "OMX video components: 5"; fi
 # Release ramdisk (make-boot.sh RELEASE=1, RELEASE.md K3): /sbin/{adbd,healthd,busybox} are symlinks to these copies
 cp "$P/root/sbin/adbd" "$P/root/sbin/healthd" "$S/bin/"; chmod 755 "$S/bin/adbd" "$S/bin/healthd"
 mkdir -p "$S/xbin"; cp "${BUSYBOX:?set BUSYBOX (tools/busybox/build.sh)}" "$S/xbin/busybox"; chmod 755 "$S/xbin/busybox"
@@ -60,7 +69,8 @@ python3 -I "$HERE/release/splash.py" "$S/etc/hero-splash.rgb565"
 # Release (RELEASE.md): the list of stock vendor files hero-vendor accepts, and empty placeholders for its bind mounts
 cp "$HERE/release/known-vendor.sha256" "$S/etc/hero-vendor.sha256"
 if [ "${RELEASE:-0}" = 1 ]; then
-  for f in etc/firmware/ti-connectivity/wl1251-fw.bin etc/firmware/msm7k_acoustic.bin lib/liboemcamera.so lib/herohwc/libGLES_qcom.so; do
+  for f in etc/firmware/ti-connectivity/wl1251-fw.bin etc/firmware/msm7k_acoustic.bin lib/liboemcamera.so lib/herohwc/libGLES_qcom.so \
+           lib/libOmxCore.so lib/libmm-adspsvc.so lib/libOmxH264Dec.so lib/libOmxMpeg4Dec.so lib/libOmxVidEnc.so; do
     mkdir -p "$S/$(dirname "$f")"; : > "$S/$f"; chmod 644 "$S/$f"; done
   echo "release: vendor placeholders"
   # Development tools (vendor/hero/dev-packages.txt, HERO_DEV=true builds): removing them from the product does not

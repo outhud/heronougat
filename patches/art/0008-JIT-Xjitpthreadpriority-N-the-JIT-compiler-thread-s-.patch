@@ -1,0 +1,145 @@
+From 1aa9b22f23b9fdeccb2ca8603289bbdc1a7616a7 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:04:10 +0000
+Subject: [PATCH 08/10] JIT: -Xjitpthreadpriority:N, the JIT compiler thread's
+ nice value
+
+ART 7.1 always runs the JIT thread pool at nice 9. On a single core (the ARM1136) a busy nice-0
+thread leaves it ~8% of the CPU, so a hot method is compiled long after it became hot: ArtBench on
+the phone ran longDiv/floatMath/doubleMath interpreted in JIT mode (p1), and under QEMU pinned to
+one host CPU the three kernels finished before their compiles started at nice 9 and ran compiled at
+nice 0 (longDiv 2,277 -> 736 ns, floatMath 1,165 -> 253 ns).
+
+-Xjitpthreadpriority:N (as later ART releases have it) sets the nice value; the default stays 9.
+unsigned int: 7.1's command-line parser has no signed int type, and an app cannot go below 0.
+
+---
+ runtime/jit/jit.cc          |  8 +++++---
+ runtime/jit/jit.h           | 11 +++++++++++
+ runtime/parsed_options.cc   |  3 +++
+ runtime/runtime_options.def |  1 +
+ 4 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/jit/jit.cc b/runtime/jit/jit.cc
+index 8cd867d..b5a7764 100644
+--- a/runtime/jit/jit.cc
++++ b/runtime/jit/jit.cc
+@@ -37,8 +37,6 @@ namespace art {
+ namespace jit {
+ 
+ static constexpr bool kEnableOnStackReplacement = true;
+-// At what priority to schedule jit threads. 9 is the lowest foreground priority on device.
+-static constexpr int kJitPoolThreadPthreadPriority = 9;
+ 
+ // JIT compiler
+ void* Jit::jit_library_handle_= nullptr;
+@@ -63,6 +61,8 @@ JitOptions* JitOptions::CreateFromRuntimeArguments(const RuntimeArgumentMap& opt
+       options.GetOrDefault(RuntimeArgumentMap::JITSaveProfilingInfo);
+ 
+   jit_options->compile_threshold_ = options.GetOrDefault(RuntimeArgumentMap::JITCompileThreshold);
++  jit_options->thread_pool_pthread_priority_ =
++      options.GetOrDefault(RuntimeArgumentMap::JITPoolThreadPthreadPriority);
+   if (jit_options->compile_threshold_ > std::numeric_limits<uint16_t>::max()) {
+     LOG(FATAL) << "Method compilation threshold is above its internal limit.";
+   }
+@@ -149,6 +149,7 @@ Jit::Jit() : dump_info_on_shutdown_(false),
+              hot_method_threshold_(0),
+              warm_method_threshold_(0),
+              osr_method_threshold_(0),
++             thread_pool_pthread_priority_(kJitPoolThreadPthreadDefaultPriority),
+              priority_thread_weight_(0),
+              invoke_transition_weight_(0) {}
+ 
+@@ -179,6 +180,7 @@ Jit* Jit::Create(JitOptions* options, std::string* error_msg) {
+   jit->hot_method_threshold_ = options->GetCompileThreshold();
+   jit->warm_method_threshold_ = options->GetWarmupThreshold();
+   jit->osr_method_threshold_ = options->GetOsrThreshold();
++  jit->thread_pool_pthread_priority_ = options->GetThreadPoolPthreadPriority();
+   jit->priority_thread_weight_ = options->GetPriorityThreadWeight();
+   jit->invoke_transition_weight_ = options->GetInvokeTransitionWeight();
+ 
+@@ -290,7 +292,7 @@ void Jit::CreateThreadPool() {
+   constexpr bool kJitPoolNeedsPeers = true;
+   thread_pool_.reset(new ThreadPool("Jit thread pool", 1, kJitPoolNeedsPeers));
+ 
+-  thread_pool_->SetPthreadPriority(kJitPoolThreadPthreadPriority);
++  thread_pool_->SetPthreadPriority(thread_pool_pthread_priority_);
+   thread_pool_->StartWorkers(Thread::Current());
+ }
+ 
+diff --git a/runtime/jit/jit.h b/runtime/jit/jit.h
+index f3a6240..b1051d2 100644
+--- a/runtime/jit/jit.h
++++ b/runtime/jit/jit.h
+@@ -39,6 +39,11 @@ class JitOptions;
+ static constexpr int16_t kJitCheckForOSR = -1;
+ static constexpr int16_t kJitHotnessDisabled = -2;
+ 
++// At what priority to schedule jit threads. 9 is the lowest foreground priority on device.
++// -Xjitpthreadpriority:N (dalvik.vm.jitpthreadpriority) overrides it: on a single core (the ARM1136), a busy
++// nice-0 thread leaves a nice-9 compiler thread ~8% of the CPU, so hot methods stay interpreted much longer.
++static constexpr int kJitPoolThreadPthreadDefaultPriority = 9;
++
+ class Jit {
+  public:
+   static constexpr bool kStressMode = kIsDebugBuild;
+@@ -194,6 +199,7 @@ class Jit {
+   uint16_t hot_method_threshold_;
+   uint16_t warm_method_threshold_;
+   uint16_t osr_method_threshold_;
++  int thread_pool_pthread_priority_;
+   uint16_t priority_thread_weight_;
+   uint16_t invoke_transition_weight_;
+   std::unique_ptr<ThreadPool> thread_pool_;
+@@ -219,6 +225,9 @@ class JitOptions {
+   size_t GetInvokeTransitionWeight() const {
+     return invoke_transition_weight_;
+   }
++  int GetThreadPoolPthreadPriority() const {
++    return thread_pool_pthread_priority_;
++  }
+   size_t GetCodeCacheInitialCapacity() const {
+     return code_cache_initial_capacity_;
+   }
+@@ -254,6 +263,7 @@ class JitOptions {
+   size_t osr_threshold_;
+   uint16_t priority_thread_weight_;
+   size_t invoke_transition_weight_;
++  int thread_pool_pthread_priority_;
+   bool dump_info_on_shutdown_;
+   bool save_profiling_info_;
+ 
+@@ -262,6 +272,7 @@ class JitOptions {
+         code_cache_initial_capacity_(0),
+         code_cache_max_capacity_(0),
+         compile_threshold_(0),
++        thread_pool_pthread_priority_(kJitPoolThreadPthreadDefaultPriority),
+         dump_info_on_shutdown_(false),
+         save_profiling_info_(false) { }
+ 
+diff --git a/runtime/parsed_options.cc b/runtime/parsed_options.cc
+index b25a1bb..b08b1d3 100644
+--- a/runtime/parsed_options.cc
++++ b/runtime/parsed_options.cc
+@@ -175,6 +175,9 @@ std::unique_ptr<RuntimeParser> ParsedOptions::MakeParser(bool ignore_unrecognize
+       .Define("-Xjittransitionweight:_")
+           .WithType<unsigned int>()
+           .IntoKey(M::JITInvokeTransitionWeight)
++      .Define("-Xjitpthreadpriority:_")
++          .WithType<unsigned int>()
++          .IntoKey(M::JITPoolThreadPthreadPriority)
+       .Define("-Xjitsaveprofilinginfo")
+           .WithValue(true)
+           .IntoKey(M::JITSaveProfilingInfo)
+diff --git a/runtime/runtime_options.def b/runtime/runtime_options.def
+index 2a96703..658fb43 100644
+--- a/runtime/runtime_options.def
++++ b/runtime/runtime_options.def
+@@ -73,6 +73,7 @@ RUNTIME_OPTIONS_KEY (unsigned int,        JITWarmupThreshold)
+ RUNTIME_OPTIONS_KEY (unsigned int,        JITOsrThreshold)
+ RUNTIME_OPTIONS_KEY (unsigned int,        JITPriorityThreadWeight)
+ RUNTIME_OPTIONS_KEY (unsigned int,        JITInvokeTransitionWeight)
++RUNTIME_OPTIONS_KEY (unsigned int,        JITPoolThreadPthreadPriority,   jit::kJitPoolThreadPthreadDefaultPriority)
+ RUNTIME_OPTIONS_KEY (MemoryKiB,           JITCodeCacheInitialCapacity,    jit::JitCodeCache::kInitialCapacity)
+ RUNTIME_OPTIONS_KEY (MemoryKiB,           JITCodeCacheMaxCapacity,        jit::JitCodeCache::kMaxCapacity)
+ RUNTIME_OPTIONS_KEY (bool,                JITSaveProfilingInfo,           false)

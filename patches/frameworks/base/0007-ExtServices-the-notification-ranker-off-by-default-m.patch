@@ -1,0 +1,29 @@
+From 287bacc9e6ac6718abee0589eed28186e39afefc Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:04:54 +0000
+Subject: [PATCH 7/7] ExtServices: the notification ranker off by default
+ (memory)
+
+HeroNougat (D97): NotificationManagerService binds the ranker at every boot, which keeps
+android.ext.services resident (~9 MB PSS) on a 288 MB phone. 7.1 works without it.
+
+---
+ packages/ExtServices/AndroidManifest.xml | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/packages/ExtServices/AndroidManifest.xml b/packages/ExtServices/AndroidManifest.xml
+index c2ca9989..06fd9fcf 100644
+--- a/packages/ExtServices/AndroidManifest.xml
++++ b/packages/ExtServices/AndroidManifest.xml
+@@ -27,7 +27,11 @@
+ 
+         <library android:name="android.ext.services"/>
+ 
++        <!-- HeroNougat (HTC Hero, 288 MB RAM): the notification ranker is off by default. Bound by
++             NotificationManagerService at every boot, it kept android.ext.services resident (~9 MB PSS) for
++             ranking that 7.1 does without (notifications keep their own order and grouping). -->
+         <service android:name=".notification.Ranker"
++                android:enabled="false"
+                 android:label="@string/notification_ranker"
+                 android:permission="android.permission.BIND_NOTIFICATION_RANKER_SERVICE"
+                 android:exported="true">

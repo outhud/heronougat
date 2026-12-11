@@ -1,7 +1,7 @@
 From 4ca42e9a21ef8a15800650c89bea9a7ccda594e9 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:36:11 +0000
-Subject: [PATCH 4/5] ActivityManager: ro.hero.anr_scale for slow devices; no
+Subject: [PATCH 4/7] ActivityManager: ro.hero.anr_scale for slow devices; no
  ANR kill of persistent processes
 
 ro.hero.anr_scale (default 1) multiplies the service and broadcast timeouts. With a scale above 1, a

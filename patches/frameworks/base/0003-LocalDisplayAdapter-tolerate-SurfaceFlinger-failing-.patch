@@ -1,7 +1,7 @@
 From b6225f3f31a365000c2da31b78b1265a33d323a4 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:36:09 +0000
-Subject: [PATCH 3/5] LocalDisplayAdapter: tolerate SurfaceFlinger failing to
+Subject: [PATCH 3/7] LocalDisplayAdapter: tolerate SurfaceFlinger failing to
  report color modes
 
 HTC Hero ROM 2 (no hardware composer, software GL): getDisplayColorModes

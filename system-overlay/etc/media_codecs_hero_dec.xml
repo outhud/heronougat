@@ -31,7 +31,8 @@
             <Limit name="blocks-per-second" range="1-11880" />
         </MediaCodec>
         <MediaCodec name="OMX.google.mpeg4.decoder" type="video/mp4v-es">
-            <Limit name="size" min="2x2" max="480x352" />
+            <!-- AOSP's limits, as 1.0-beta4: in software 320x240 plays at about 2/3 speed -->
+            <Limit name="size" min="2x2" max="352x288" />
             <Limit name="alignment" value="2x2" />
             <Limit name="block-size" value="16x16" />
             <Limit name="blocks-per-second" range="12-11880" />

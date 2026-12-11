@@ -1,7 +1,7 @@
 From 769905fd2f5f81a64cc280f55620cc60a45f80fa Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:37:01 +0000
-Subject: [PATCH 5/7] ARMv6: the Optimizing ARM code generator in ARM state,
+Subject: [PATCH 05/10] ARMv6: the Optimizing ARM code generator in ARM state,
  soft-float lowering
 
 * ARMv6: Optimizing ARM code generator in ARM state (Arm32Assembler); FP methods first left to the interpreter

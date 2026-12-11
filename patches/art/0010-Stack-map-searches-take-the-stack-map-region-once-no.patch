@@ -1,0 +1,100 @@
+From cb92411a718fb654474df298d8d9cf2ac21d2cb3 Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:51:15 +0000
+Subject: [PATCH 10/10] Stack map searches: take the stack map region once, not
+ per entry
+
+CodeInfo::GetStackMapForNativePcOffset, GetStackMapForDexPc and GetCatchStackMapForDexPc are
+linear searches that called GetStackMapAt(i) per entry: it recomputes the stack map region and
+carves the entry out of it, two bounds-checked, out-of-line MemoryRegion::Subregion() calls per
+step. They now take the region once (GetStackMaps(), bounds-checked there) and step through it;
+same search order and results.
+
+Found with a SIGPROF sampler on the phone (tools/sigprof in hero-art; the ARM1136 kernel has no
+perf events): building an exception's stack trace (ArtBench excNewOnly, compiled code) spent
+16.5% in MemoryRegion::Subregion and 12.4% in GetStackMapForNativePcOffset, one search per frame;
+catch delivery (excThrowPrebuilt) ~12%. Every stack walk over compiled frames uses these: GC root
+visiting, exceptions, deoptimization, stack traces.
+
+Tested (QEMU arm1136,vfp=off): the stage 3 compiled-code run-tests (host dex2oat speed, boot
+image) 280/7/2 with the same compiled/attempted counts as before; the -Xint run-tests 280/7/2.
+
+---
+ runtime/stack_map.h | 42 ++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/stack_map.h b/runtime/stack_map.h
+index 7c50f97..dd28aba 100644
+--- a/runtime/stack_map.h
++++ b/runtime/stack_map.h
+@@ -1172,9 +1172,19 @@ class CodeInfo {
+     return InlineInfo(region_.Subregion(offset, region_.size() - offset));
+   }
+ 
++  // The searches below take the stack map region once (GetStackMaps(), bounds-checked there) and step
++  // through it, instead of GetStackMapAt(i), which recomputes the region and carves the entry out
++  // with two bounds-checked, out-of-line MemoryRegion::Subregion() calls per entry. On the ARM1136
++  // those calls were ~30% of building an exception's stack trace (one search per compiled frame).
+   StackMap GetStackMapForDexPc(uint32_t dex_pc, const CodeInfoEncoding& encoding) const {
+-    for (size_t i = 0, e = GetNumberOfStackMaps(encoding); i < e; ++i) {
+-      StackMap stack_map = GetStackMapAt(i, encoding);
++    const size_t e = GetNumberOfStackMaps(encoding);
++    if (e == 0) {
++      return StackMap();
++    }
++    const MemoryRegion stack_maps = GetStackMaps(encoding);
++    const size_t stack_map_size = encoding.stack_map_size_in_bytes;
++    for (size_t i = 0; i < e; ++i) {
++      StackMap stack_map = StackMapInRegion(stack_maps, i, stack_map_size);
+       if (stack_map.GetDexPc(encoding.stack_map_encoding) == dex_pc) {
+         return stack_map;
+       }
+@@ -1185,8 +1195,14 @@ class CodeInfo {
+   // Searches the stack map list backwards because catch stack maps are stored
+   // at the end.
+   StackMap GetCatchStackMapForDexPc(uint32_t dex_pc, const CodeInfoEncoding& encoding) const {
+-    for (size_t i = GetNumberOfStackMaps(encoding); i > 0; --i) {
+-      StackMap stack_map = GetStackMapAt(i - 1, encoding);
++    const size_t e = GetNumberOfStackMaps(encoding);
++    if (e == 0) {
++      return StackMap();
++    }
++    const MemoryRegion stack_maps = GetStackMaps(encoding);
++    const size_t stack_map_size = encoding.stack_map_size_in_bytes;
++    for (size_t i = e; i > 0; --i) {
++      StackMap stack_map = StackMapInRegion(stack_maps, i - 1, stack_map_size);
+       if (stack_map.GetDexPc(encoding.stack_map_encoding) == dex_pc) {
+         return stack_map;
+       }
+@@ -1230,8 +1246,14 @@ class CodeInfo {
+     // TODO: Safepoint stack maps are sorted by native_pc_offset but catch stack
+     //       maps are not. If we knew that the method does not have try/catch,
+     //       we could do binary search.
+-    for (size_t i = 0, e = GetNumberOfStackMaps(encoding); i < e; ++i) {
+-      StackMap stack_map = GetStackMapAt(i, encoding);
++    const size_t e = GetNumberOfStackMaps(encoding);
++    if (e == 0) {
++      return StackMap();
++    }
++    const MemoryRegion stack_maps = GetStackMaps(encoding);
++    const size_t stack_map_size = encoding.stack_map_size_in_bytes;
++    for (size_t i = 0; i < e; ++i) {
++      StackMap stack_map = StackMapInRegion(stack_maps, i, stack_map_size);
+       if (stack_map.GetNativePcOffset(encoding.stack_map_encoding) == native_pc_offset) {
+         return stack_map;
+       }
+@@ -1250,6 +1272,14 @@ class CodeInfo {
+             bool dump_stack_maps) const;
+ 
+  private:
++  // Entry `i` of a stack map region returned by GetStackMaps() (which bounds-checked it).
++  static ALWAYS_INLINE StackMap StackMapInRegion(const MemoryRegion& stack_maps,
++                                                 size_t i,
++                                                 size_t stack_map_size) {
++    DCHECK_LE((i + 1) * stack_map_size, stack_maps.size());
++    return StackMap(MemoryRegion(stack_maps.start() + i * stack_map_size, stack_map_size));
++  }
++
+   MemoryRegion GetStackMaps(const CodeInfoEncoding& encoding) const {
+     return region_.size() == 0
+         ? MemoryRegion()

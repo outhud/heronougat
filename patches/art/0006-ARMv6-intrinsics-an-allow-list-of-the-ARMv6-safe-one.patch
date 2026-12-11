@@ -1,7 +1,7 @@
 From acaa8ac2a510108e61e552cd328696be7aa715e8 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:37:01 +0000
-Subject: [PATCH 6/7] ARMv6: intrinsics, an allow-list of the ARMv6-safe ones
+Subject: [PATCH 06/10] ARMv6: intrinsics, an allow-list of the ARMv6-safe ones
 
 * ARMv6: intrinsics on, an allow-list of the ARMv6-safe ones
 43 intrinsics whose ARM code is ARM-state ARMv6 with no FP: numberOfLeadingZeros, the

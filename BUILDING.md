@@ -1,7 +1,8 @@
 # Building HeroNougat
 
-You need a Linux PC with ~150 GB free, Docker, `repo`, git, Python 3 with Pillow, `device-tree-compiler` (`fdtput`),
-`xz`, curl, and an `arm-linux-gnueabi-` cross compiler (Ubuntu: `gcc-arm-linux-gnueabi`). Paths below are examples.
+You need a Linux PC with ~150 GB free, Docker, `repo`, git, Python 3 with Pillow and numpy, the Roboto fonts (Ubuntu:
+`fonts-roboto-hinted`; the boot logo), `device-tree-compiler` (`fdtput`), `xz`, curl, and an `arm-linux-gnueabi-` cross
+compiler (Ubuntu: `gcc-arm-linux-gnueabi`). Paths below are examples.
 
 ## 1. The kernel
 ```
@@ -43,4 +44,5 @@ BUSYBOX=~/hn/busybox/busybox HERO_MOUNT=~/hn/hero-mount RELVER=1.0-beta1 \
   ./release/make-release.sh ~/hn/kernel-out
 ```
 The zip lands in `out/` (`OUT=` to change). Install it from ClockworkMod 2.5.0.7 (see the release notes). The phone
-must still have its stock ROM's files: the installer copies four of them (`release/known-vendor.sha256`).
+must still have its stock ROM's files: the installer copies four of them, plus five optional video codec files
+(`release/known-vendor.sha256`).

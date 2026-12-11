@@ -1,7 +1,7 @@
 From be97647d7b0b1c46416a429567fb97fb722c4fe0 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:36:09 +0000
-Subject: [PATCH 2/5] Devices without OpenGL ES 2.0 (ro.hero.nohwui) and
+Subject: [PATCH 2/7] Devices without OpenGL ES 2.0 (ro.hero.nohwui) and
  without a keyguard service at start
 
 * Keyguard-less devices: no stuck scrim; ro.hero.nohwui for devices without OpenGL ES 2.0

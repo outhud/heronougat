@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- hero-art 1.0-beta5 (VIDEO-ENC.md, s19-b5cam): the Hero's camcorder profiles. Without this file MediaProfiles uses
+     its built-in defaults, which ask the camera for 20 fps; camera.hero offers 15 fps only, so CameraSource refused and
+     every recording failed ("Requested frame rate (20) is not supported: 15", MediaRecorder start -19).
+     What venc-k10 proved on the phone: the ADSP encoder (HTC's libOmxVidEnc) for H.263 and MPEG-4 simple profile up to
+     352x288, with AMR-NB from the mic, in 3GP (the stock ROM's camcorder format too). Bit rates within the stock ROM's
+     ro.media.enc.vid.* range (64-800 kbit/s). MediaProfiles.cpp reads each element's attributes by position: keep
+     the order. -->
+<MediaSettings>
+    <CamcorderProfiles cameraId="0">
+        <EncoderProfile quality="low" fileFormat="3gp" duration="30">
+            <Video codec="h263" bitRate="192000" width="176" height="144" frameRate="15" />
+            <Audio codec="amrnb" bitRate="12200" sampleRate="8000" channels="1" />
+        </EncoderProfile>
+        <EncoderProfile quality="high" fileFormat="3gp" duration="30">
+            <Video codec="m4v" bitRate="512000" width="352" height="288" frameRate="15" />
+            <Audio codec="amrnb" bitRate="12200" sampleRate="8000" channels="1" />
+        </EncoderProfile>
+        <EncoderProfile quality="qcif" fileFormat="3gp" duration="30">
+            <Video codec="h263" bitRate="192000" width="176" height="144" frameRate="15" />
+            <Audio codec="amrnb" bitRate="12200" sampleRate="8000" channels="1" />
+        </EncoderProfile>
+        <EncoderProfile quality="cif" fileFormat="3gp" duration="30">
+            <Video codec="m4v" bitRate="512000" width="352" height="288" frameRate="15" />
+            <Audio codec="amrnb" bitRate="12200" sampleRate="8000" channels="1" />
+        </EncoderProfile>
+        <ImageEncoding quality="95" />
+        <ImageEncoding quality="80" />
+        <ImageEncoding quality="70" />
+        <ImageDecoding memCap="20000000" />
+    </CamcorderProfiles>
+
+    <EncoderOutputFileFormat name="3gp" />
+    <EncoderOutputFileFormat name="mp4" />
+
+    <VideoEncoderCap name="h263" enabled="true"
+        minBitRate="64000" maxBitRate="800000"
+        minFrameWidth="96" maxFrameWidth="352"
+        minFrameHeight="96" maxFrameHeight="288"
+        minFrameRate="1" maxFrameRate="15" />
+    <VideoEncoderCap name="m4v" enabled="true"
+        minBitRate="64000" maxBitRate="800000"
+        minFrameWidth="96" maxFrameWidth="352"
+        minFrameHeight="96" maxFrameHeight="288"
+        minFrameRate="1" maxFrameRate="15" />
+
+    <AudioEncoderCap name="amrnb" enabled="true"
+        minBitRate="5525" maxBitRate="12200"
+        minSampleRate="8000" maxSampleRate="8000"
+        minChannels="1" maxChannels="1" />
+    <AudioEncoderCap name="aac" enabled="true"
+        minBitRate="8000" maxBitRate="96000"
+        minSampleRate="8000" maxSampleRate="48000"
+        minChannels="1" maxChannels="1" />
+
+    <VideoDecoderCap name="wmv" enabled="false" />
+    <AudioDecoderCap name="wma" enabled="false" />
+</MediaSettings>

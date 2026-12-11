@@ -27,6 +27,6 @@ vendor files at boot from the user's stock ROM (they are never shipped).
 - AOSP and the patches to it: Apache-2.0, as AOSP. `vendor/hero/gps-hero/gb/`: Gingerbread's librpc and loc_api
   (Apache-2.0, Sun RPC, Qualcomm BSD; see their NOTICE files).
 - HeroNougat's own code (HALs, tools, scripts, installer): Apache-2.0 ([LICENSE](LICENSE)).
-- The boot logo uses Noto Sans (SIL Open Font License).
+- The boot logo uses Roboto (Apache License 2.0).
 - HTC's files (Wi-Fi firmware, acoustic table, camera and GPU libraries) are not in this repository or in any
   release; the installer copies them from the user's own phone.

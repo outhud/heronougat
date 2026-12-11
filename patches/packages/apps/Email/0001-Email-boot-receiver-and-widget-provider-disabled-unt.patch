@@ -1,0 +1,69 @@
+From 8f850658c64ad1482e609fc1b74900eacaa6430e Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:05:08 +0000
+Subject: [PATCH] Email: boot receiver and widget provider disabled until an
+ account exists (memory)
+
+HeroNougat (D97): EmailBroadcastReceiver (BOOT_COMPLETED, ...) and WidgetProvider started Email at
+every boot on a phone without accounts and kept it resident (~18 MB PSS of 288 MB). Both are now
+disabled in the manifest and follow the accounts in EmailProvider.setServicesEnabled, like
+AttachmentService: enabled when an account exists, back to the manifest default when none does.
+
+---
+ AndroidManifest.xml                                      | 8 ++++++--
+ .../com/android/email/provider/EmailProvider.java        | 9 +++++++++
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index ae13064..edf7b41 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -420,7 +420,11 @@
+ 
+         <service android:name="com.android.mail.compose.EmptyService"/>
+         <!-- Widget -->
+-        <receiver android:name=".provider.WidgetProvider" android:label="@string/app_name">
++        <!-- HeroNougat: disabled until an account exists (EmailProvider.setServicesEnabled), like the
++             EmailBroadcastReceiver below: otherwise their broadcasts start Email at every boot on a phone
++             without accounts (~18 MB PSS kept resident). -->
++        <receiver android:name=".provider.WidgetProvider" android:label="@string/app_name"
++            android:enabled="false">
+             <intent-filter>
+                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+             </intent-filter>
+@@ -461,7 +465,7 @@
+ 
+         <receiver
+             android:name=".service.EmailBroadcastReceiver"
+-            android:enabled="true">
++            android:enabled="false">
+             <intent-filter>
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                 <action android:name="android.intent.action.DEVICE_STORAGE_LOW" />
+diff --git a/provider_src/com/android/email/provider/EmailProvider.java b/provider_src/com/android/email/provider/EmailProvider.java
+index 4bd9d4d..986cce1 100644
+--- a/provider_src/com/android/email/provider/EmailProvider.java
++++ b/provider_src/com/android/email/provider/EmailProvider.java
+@@ -73,6 +73,7 @@ import com.android.email.SecurityPolicy;
+ import com.android.email.activity.setup.AccountSecurity;
+ import com.android.email.activity.setup.AccountSettingsUtils;
+ import com.android.email.service.AttachmentService;
++import com.android.email.service.EmailBroadcastReceiver;
+ import com.android.email.service.EmailServiceUtils;
+ import com.android.email.service.EmailServiceUtils.EmailServiceInfo;
+ import com.android.emailcommon.Logging;
+@@ -6349,6 +6350,14 @@ public class EmailProvider extends ContentProvider
+                 enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED :
+                         PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                 PackageManager.DONT_KILL_APP);
++        // HeroNougat: the boot/account broadcast receiver and the widget provider are disabled in the manifest so
++        // that Email does not start at every boot without accounts; they follow the accounts like the services.
++        for (Class<?> c : new Class<?>[] { EmailBroadcastReceiver.class, WidgetProvider.class }) {
++            pm.setComponentEnabledSetting(new ComponentName(context, c),
++                    enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED :
++                            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
++                    PackageManager.DONT_KILL_APP);
++        }
+ 
+         // Start/stop the various services depending on whether there are any accounts
+         // TODO: Make sure that the AttachmentService responds to this request as it

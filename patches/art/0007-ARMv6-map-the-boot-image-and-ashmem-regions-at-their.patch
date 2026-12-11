@@ -1,7 +1,7 @@
 From 813c4112d0af4e9ac5bc2986a7d010438a34ba89 Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:37:01 +0000
-Subject: [PATCH 7/7] ARMv6: map the boot image and ashmem regions at their
+Subject: [PATCH 07/10] ARMv6: map the boot image and ashmem regions at their
  requested address (VIPT aliasing caches)
 
 * ARMv6: pad each boot image to SHMLBA (16 KB) so it maps at its address

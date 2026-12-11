@@ -32,6 +32,12 @@ $(call inherit-product-if-exists, external/roboto-fonts/fonts.mk)
 
 # core_minimal has no setup wizard: Provision marks the first user set up (otherwise HOME is ignored).
 PRODUCT_PACKAGES += Provision
+
+# core_minimal also has no DefaultContainerService (com.android.defcontainer; core.mk and core_tiny.mk do).
+# PackageManagerService binds it to copy and parse every APK it installs; without it each install fails with
+# "Failed to bind to media container service" -> INSTALL_FAILED_INTERNAL_ERROR (pm install, adb install, the
+# PackageInstaller app, F-Droid), and app size measurement fails too.
+PRODUCT_PACKAGES += DefaultContainerService
 PRODUCT_COPY_FILES += \
     frameworks/base/data/keyboards/Generic.kl:system/usr/keylayout/Generic.kl \
     frameworks/base/data/keyboards/Generic.kcm:system/usr/keychars/Generic.kcm \
@@ -147,6 +153,12 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     frameworks/av/media/libstagefright/data/media_codecs_google_audio.xml:system/etc/media_codecs_google_audio.xml \
     frameworks/av/media/libstagefright/data/media_codecs_google_telephony.xml:system/etc/media_codecs_google_telephony.xml
+
+# 1.0-beta5: the ADSP video codecs (VIDEO-DEC.md, VIDEO-ENC.md). libstagefrighthw (vendor/hero omx-hero) is the
+# vendor OMX plugin for HTC's Qualcomm components (H.264/MPEG-4/H.263 decoders, MPEG-4/H.263 encoder), which
+# hero-vendor bind-mounts from the user's stock files; media_codecs_hero_{dec,enc}.xml are in system-overlay.
+PRODUCT_PACKAGES += \
+    libstagefrighthw
 
 # hero-vendor makes HTC's files (Wi-Fi firmware, acoustic table, camera library, the composer's GLES library) at boot
 # from the user's stock files, which the installer copies to the SD card.

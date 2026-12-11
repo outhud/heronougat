@@ -1,0 +1,38 @@
+From 62aabedcf4f19e3c9f590d795a3c3c47d4a1671a Mon Sep 17 00:00:00 2001
+From: outhud <outhud@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:04:11 +0000
+Subject: [PATCH 6/7] AndroidRuntime: dalvik.vm.jitpthreadpriority ->
+ -Xjitpthreadpriority
+
+The JIT compiler thread's nice value (ART default 9), for single-core devices where a nice-9
+compiler thread starves while the app is busy.
+
+---
+ core/jni/AndroidRuntime.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/core/jni/AndroidRuntime.cpp b/core/jni/AndroidRuntime.cpp
+index 174d382c..0b226b88 100644
+--- a/core/jni/AndroidRuntime.cpp
++++ b/core/jni/AndroidRuntime.cpp
+@@ -597,6 +597,7 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+     char useJitProfilesOptsBuf[sizeof("-Xjitsaveprofilinginfo:")-1 + PROPERTY_VALUE_MAX];
+     char jitprithreadweightOptBuf[sizeof("-Xjitprithreadweight:")-1 + PROPERTY_VALUE_MAX];
+     char jittransitionweightOptBuf[sizeof("-Xjittransitionweight:")-1 + PROPERTY_VALUE_MAX];
++    char jitpthreadpriorityOptBuf[sizeof("-Xjitpthreadpriority:")-1 + PROPERTY_VALUE_MAX];
+     char gctypeOptsBuf[sizeof("-Xgc:")-1 + PROPERTY_VALUE_MAX];
+     char backgroundgcOptsBuf[sizeof("-XX:BackgroundGC=")-1 + PROPERTY_VALUE_MAX];
+     char heaptargetutilizationOptsBuf[sizeof("-XX:HeapTargetUtilization=")-1 + PROPERTY_VALUE_MAX];
+@@ -715,6 +716,12 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+                        jittransitionweightOptBuf,
+                        "-Xjittransitionweight:");
+ 
++    // The JIT compiler thread's nice value (ART default 9). On a single core a lower value gets hot methods
++    // compiled while the app is busy instead of after it goes idle.
++    parseRuntimeOption("dalvik.vm.jitpthreadpriority",
++                       jitpthreadpriorityOptBuf,
++                       "-Xjitpthreadpriority:");
++
+     property_get("ro.config.low_ram", propBuf, "");
+     if (strcmp(propBuf, "true") == 0) {
+       addOption("-XX:LowMemoryMode");

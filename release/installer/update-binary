@@ -17,7 +17,7 @@ API=$1; FD=$2; ZIP=$3
 P=${HV_PROC:-/proc}; SD=${HV_SDCARD:-/sdcard}; SYS=${HV_SYSTEM:-/system}; TMP=${HV_TMP:-/tmp/heroart}
 BATT=${HV_BATT:-/sys/class/power_supply/battery/capacity}; MTDSYS=${HV_MTDSYS:-/dev/block/mtdblock3}
 FLASH=${HV_FLASH:-flash_image}; DUMP=${HV_DUMP:-dump_image}; DF=${HV_DF:-df}; SYNC=${HV_SYNC:-sync}
-DIR=$SD/heroart; NEW=$SD/.heroart-new; RAW=$DIR/vendor-raw
+DIR=$SD/${HV_DIRNAME:-heroart}; NEW=$SD/.heroart-new; RAW=$DIR/vendor-raw	# HV_DIRNAME: phone tests beside an install
 
 out() { eval "echo \"\$*\" >&$FD"; }	# the recovery's pipe (a dup: reopening /proc/self/fd/N would truncate a file)
 # Screen lines stay within ~34 columns (CWM 2.5's font on 320 px; owner 2026-12-02); details go to stdout, which the
@@ -73,19 +73,28 @@ if ! grep -q " $SYS " "$P/mounts"; then
   mount -t yaffs2 -o ro "$MTDSYS" "$SYS" 2>/dev/null && MOUNTED_SYS=1 || { say "(phone /system not readable:"; say " using the SD card copies)"; }
 fi
 say "Vendor files -> heroart/vendor-raw"
-MISSING=
+MISSING=; VIDEO_OFF=
+# NAME:PATH-IN-/system:FEATURE[:opt]. The first four are required (or ALLOW-MISSING); the video files (1.0-beta5,
+# VIDEO-DEC.md/VIDEO-ENC.md: the ADSP codecs) are optional: without them video uses Google's software decoder only.
 for e in Fw1251r1c.bin:etc/wifi/Fw1251r1c.bin:Wi-Fi AudioPara4.csv:etc/AudioPara4.csv:mic \
-         liboemcamera.so:lib/liboemcamera.so:camera libGLES_qcom.so:lib/egl/libGLES_qcom.so:GPU; do
-  n=${e%%:*}; r=${e#*:}; f=${r#*:}; r=${r%%:*}
+         liboemcamera.so:lib/liboemcamera.so:camera libGLES_qcom.so:lib/egl/libGLES_qcom.so:GPU \
+         libOmxCore.so:lib/libOmxCore.so:video:opt libmm-adspsvc.so:lib/libmm-adspsvc.so:video:opt \
+         libOmxH264Dec.so:lib/libOmxH264Dec.so:video:opt libOmxMpeg4Dec.so:lib/libOmxMpeg4Dec.so:video:opt \
+         libOmxVidEnc.so:lib/libOmxVidEnc.so:video:opt; do
+  n=${e%%:*}; r=${e#*:}; f=${r#*:}; r=${r%%:*}; o=${f#*:}; f=${f%%:*}; [ "$o" = opt ] || o=
   have=$(fhash "$RAW/$n")
   if [ -n "$have" ] && known "$n" "$have"; then say "$(row "$n" "kept (SD card)")"; log "$n kept from $RAW ($have)"; continue; fi
   h=$(fhash "$SYS/$r")
   if [ -n "$h" ] && known "$n" "$h"; then
     cp "$SYS/$r" "$RAW/$n.tmp" && [ "$(fhash "$RAW/$n.tmp")" = "$h" ] && mv "$RAW/$n.tmp" "$RAW/$n" || die "ERROR: copying $n failed."
     say "$(row "$n" "copied (phone)")"; log "$n copied from /system/$r ($h)"
+  elif [ -n "$o" ]; then
+    if [ -n "$h" ]; then log "$n on the phone is unknown ($h): optional, feature off"; else log "$n not on the phone (/system/$r): optional, feature off"; fi
+    VIDEO_OFF="$VIDEO_OFF $n"
   elif [ -n "$h" ]; then say "$(row "$n" "unknown ($f)")"; log "$n on the phone is unknown ($h)"; MISSING="$MISSING $n"
   else say "$(row "$n" "missing ($f)")"; log "$n not on the phone (/system/$r)"; MISSING="$MISSING $n"; fi
 done
+[ -n "$VIDEO_OFF" ] && { say "(no HTC video codecs: video"; say " plays in software only)"; }
 [ -n "$MOUNTED_SYS" ] && umount "$SYS"; MOUNTED_SYS=
 if [ -n "$MISSING" ] && [ ! -e "$DIR/ALLOW-MISSING" ]; then
   log "missing vendor files:$MISSING"
@@ -107,6 +116,7 @@ say "System image .............. ok"
 if [ -e "$DIR/userdata.img" ] && [ -z "$WIPE" ]; then section 0.1 0; say "Keeping your data"; log "userdata.img kept (create $DIR/WIPE for a fresh one)"
 else
   say "New data image (~2 min)..."; section 0.1 $(( DATA_B / 9000000 + 10 ))
+  rm -f "$DIR/userdata.img"	# WIPE: the old image goes first (the space check counted it as free; a full card had no room for both)
   unzip -p "$ZIP" heroart/userdata.img > "$NEW/userdata.img" || die "ERROR: the data image is" "damaged (zip CRC)."
   mv "$NEW/userdata.img" "$DIR/userdata.img" || die "ERROR: moving userdata.img failed."; rm -f "$DIR/WIPE"
   say "Data image ................ ok"

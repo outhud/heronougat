@@ -1,7 +1,7 @@
 From 143670ee33c1cb4a0369fa2ef1b269857d546f5c Mon Sep 17 00:00:00 2001
 From: outhud <outhud@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:37:00 +0000
-Subject: [PATCH 4/7] ARMv6: Arm32Assembler ARMv6 mode (literal pools,
+Subject: [PATCH 04/10] ARMv6: Arm32Assembler ARMv6 mode (literal pools,
  immediates, barriers, jump tables)
 
 Arm32Assembler gets an `armv6` constructor argument, default !kArmUsesThumb2, so only the

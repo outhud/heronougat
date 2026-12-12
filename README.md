@@ -8,6 +8,35 @@ vendor files at boot from the user's stock ROM (they are never shipped).
 - Releases and the install guide: see this repository's Releases page
 - How to build it yourself: [BUILDING.md](BUILDING.md)
 
+## Highlights
+**Android's ART runtime ported to ARMv6.** ART, Android's runtime since 5.0, supports only ARMv7 and newer: its
+ARM code relies on VFP floating point, Thumb-2 and ARMv7-only instructions. The Hero's ARM1136 is ARMv6 and has no
+VFP. HeroNougat ports ART 7.1 to it (`patches/art`, 23 patches):
+- **Compiler**: the Optimizing compiler generates ARMv6 code in ARM state (ARMv7 builds use Thumb-2). A new
+  soft-float lowering pass turns float and double operations into runtime calls. The assembler gains an ARMv6 mode.
+  The boot classpath and apps are compiled ahead of time on the PC (`dexpreopt.sh`), and the JIT, including
+  on-stack replacement, runs on the phone.
+- **Runtime**: the entry points, the fast assembly interpreter (mterp, with 29 floating-point handlers on core
+  registers) and the atomics are rewritten for ARMv6. mterp makes interpreted code 2.2x faster than the portable
+  C++ interpreter on the phone.
+- **Checked against stock ARMv7**: ART's run-tests and runtime gtests give the same results as on ARMv7. Floating-point
+  results are bit-identical (2,325 cases).
+- Below ART: an ARMv6 target for the build system and bionic, a fixed libgcc float add/subtract (wrong on subnormal
+  numbers), a memfd fallback for ashmem, and ART's image and shared-memory mappings adapted to the ARM1136's
+  aliasing caches (16 KB colour alignment).
+
+**The Hero's hardware on a mainline kernel.** The 2009 phone runs Linux 7.3.5 rather than HTC's 2.6.29. Supported
+hardware:
+- GPU-accelerated composition on the Adreno 130, through HTC's own GLES library.
+- Wi-Fi (WPA2) on the TI WL1251.
+- Sound through the ADSP, with HTC's acoustic tuning.
+- The 5 MP camera with hardware JPEG and a viewfinder scaled by the display controller.
+- Hardware video playback (H.264, MPEG-4, H.263) on the video DSP.
+- Sensors, GPS, vibration, LEDs and the trackball.
+
+HTC's 2009 libraries (camera, GPU, video codecs) run under Android 7.1. They are copied from the user's own phone
+and, where needed, adapted at boot (`hero-vendor`).
+
 ## What is in this repository
 | Path | What |
 |---|---|

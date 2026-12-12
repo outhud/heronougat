@@ -1,0 +1,4 @@
+# HTC Hero power / end-call button (7.3 driver "gpio-keys", GPIO 20, a wakeup source; DT linux,code = KEY_END).
+# Without this file Generic.kl made it MOVE_END, so the button did nothing (owner, 2026-12-12). POWER: a short press
+# turns the screen off/on, a hold opens the power menu. (HTC's own ROMs used ENDCALL; calls are untested here.)
+key 107   POWER

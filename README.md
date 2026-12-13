@@ -1,7 +1,7 @@
 # HeroNougat
 
 Android 7.1.2 (Nougat) for the original **GSM HTC Hero** (2009, Qualcomm MSM7200A, ARMv6), on a mainline Linux
-7.3.5 kernel. It installs from ClockworkMod Recovery 2.5.0.7 as one zip, runs from the SD card, and builds HTC's own
+7.3.8 kernel. It installs from ClockworkMod Recovery 2.5.0.7 as one zip, runs from the SD card, and builds HTC's own
 vendor files at boot from the user's stock ROM (they are never shipped).
 
 - Kernel source: [heronougat-kernel](https://github.com/outhud/heronougat-kernel) (GPL-2.0)
@@ -25,7 +25,7 @@ VFP. HeroNougat ports ART 7.1 to it (`patches/art`, 23 patches):
   numbers), a memfd fallback for ashmem, and ART's image and shared-memory mappings adapted to the ARM1136's
   aliasing caches (16 KB colour alignment).
 
-**The Hero's hardware on a mainline kernel.** The 2009 phone runs Linux 7.3.5 rather than HTC's 2.6.29. Supported
+**The Hero's hardware on a mainline kernel.** The 2009 phone runs Linux 7.3.8 rather than HTC's 2.6.29. Supported
 hardware:
 - GPU-accelerated composition on the Adreno 130, through HTC's own GLES library.
 - Wi-Fi (WPA2) on the TI WL1251.

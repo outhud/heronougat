@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-kernel.sh KSRC OUT : the HeroNougat kernel from a heronougat-kernel checkout (Linux 7.3.5 + the HTC Hero port)
+# build-kernel.sh KSRC OUT : the HeroNougat kernel from a heronougat-kernel checkout (Linux 7.3.8 + the HTC Hero port)
 # with arch/arm/configs/heronougat_defconfig. OUT gets zImage, hero.dtb, Image, System.map, vmlinux, modules/ (flat,
 # stripped) and modroot/ (modules_install, for modules.dep): the layout make-boot.sh and make-images.sh (KMOD=) take.
 # Needs an arm-linux-gnueabi- cross compiler.
